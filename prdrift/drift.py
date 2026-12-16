@@ -1,0 +1,129 @@
+"""Find pull requests that still merge cleanly but may have changed in meaning.
+
+Git reports a conflict only when two changes touch the same lines. It says
+nothing when the base branch has added a new caller of a function your pull
+request rewrites. This module looks for that, with git alone and no model.
+
+Go source only, for now: function names are read from diff hunk headers.
+A flag is a place to read, not a verdict.
+"""
+import collections, os, re, subprocess
+
+# Names too common to search for: every hit would be noise.
+STOP = {
+    "String", "Error", "Run", "New", "Close", "Name", "init", "main", "Get", "Set", "Len", "Less", "Swap",
+    "Open", "Read", "Write", "Start", "Stop", "Type", "Validate", "Reset", "Add", "Load", "Save", "List",
+    "Init", "Status", "Update", "Create", "Delete", "Find", "Parse", "Format", "Check", "Apply", "Execute",
+    "Unwrap", "Commit",
+}
+FUNC_IN_HUNK = re.compile(r"@@.*?@@\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)")
+FUNC_ADDED = re.compile(r"\+func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)")
+
+
+def sh(args, cwd=None, check=True, timeout=3600):
+    r = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True, timeout=timeout)
+    if check and r.returncode != 0:
+        raise RuntimeError("%s -> rc %d: %s" % (" ".join(args)[:160], r.returncode, r.stderr[-300:]))
+    return r.stdout
+
+
+def is_code(path):
+    return path.endswith(".go") and not path.endswith("_test.go")
+
+
+def funcs_in_diff(diff_text):
+    """file -> names of functions a unified diff (made with -U0) changes or adds."""
+    res = collections.defaultdict(set)
+    cur = None
+    for line in diff_text.split("\n"):
+        if line.startswith("+++ "):
+            cur = line[6:] if line.startswith("+++ b/") else None
+            continue
+        if not cur or not is_code(cur):
+            continue
+        m = FUNC_IN_HUNK.search(line) if line.startswith("@@") else (FUNC_ADDED.match(line) if line.startswith("+func") else None)
+        if m:
+            res[cur].add(m.group(1))
+    return res
+
+
+def funcs_changed(repo, a, b, files=None):
+    out = sh(["git", "diff", "-U0", "--no-color", a, b, "--"] + (files if files else ["*.go"]), cwd=repo, check=False)
+    return funcs_in_diff(out)
+
+
+def grep(repo, rev, symbol):
+    r = subprocess.run(["git", "grep", "-n", "-w", "-F", symbol, rev, "--", "*.go"], cwd=repo,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    out = []
+    for line in r.stdout.split("\n"):
+        parts = line.split(":", 3)
+        if len(parts) == 4:
+            out.append((parts[1], parts[2], parts[3].strip()))
+    return out
+
+
+def searchable(names):
+    return sorted(n for n in names if n not in STOP and len(n) >= 4
+                  and not re.match(r"(Test|Benchmark|Example|Fuzz)", n))
+
+
+def scan(repo, head, base_branch, max_symbols=30):
+    """Compare one pull request head with the base branch. Returns a dict; see flag()."""
+    try:
+        base = sh(["git", "merge-base", head, base_branch], cwd=repo).strip()
+    except RuntimeError:
+        return {"error": "no merge-base found (history may be too shallow)"}
+    files = [f for f in sh(["git", "diff", "--name-only", base, head], cwd=repo).split("\n") if f]
+    code = [f for f in files if is_code(f)]
+    behind = int(sh(["git", "rev-list", "--count", "%s..%s" % (base, base_branch)], cwd=repo).strip() or 0)
+    commits = []
+    if code:
+        commits = [x for x in sh(["git", "log", "--format=%h|%cs|%s", "%s..%s" % (base, base_branch), "--"] + code, cwd=repo).split("\n") if x]
+    pr_funcs = funcs_changed(repo, base, head)
+    base_funcs = funcs_changed(repo, base, base_branch, code) if code else {}
+    same = sorted("%s:%s" % (f, n) for f, names in pr_funcs.items() for n in names if n in base_funcs.get(f, set()))
+    symbols = searchable({n for names in pr_funcs.values() for n in names})
+    refs = []
+    for s in symbols[:max_symbols]:
+        before = {(p, c) for p, _, c in grep(repo, base, s)}
+        for p, ln, c in grep(repo, base_branch, s):
+            if (p, c) in before or c.startswith(("//", "*", "/*")):
+                continue
+            if re.match(r"func\s+(\([^)]*\)\s*)?" + re.escape(s) + r"\b", c):
+                continue
+            refs.append({"symbol": s, "file": p, "line": int(ln), "text": c[:150]})
+    return {
+        "merge_base": base[:10], "base_ahead": behind, "files": files, "code_files": code,
+        "base_commits_same_files": commits, "same_function_edits": same, "symbols": symbols,
+        "symbols_not_searched": max(0, len(symbols) - max_symbols),
+        "new_refs_code": [r for r in refs if not r["file"].endswith("_test.go")],
+        "new_refs_tests": [r for r in refs if r["file"].endswith("_test.go")],
+    }
+
+
+def flag(result):
+    """READ: the base changed a function this pull request changes, or added a reference to one.
+    look: the base touched the same files, or added a reference in a test. quiet: neither."""
+    if "error" in result:
+        return "error"
+    if result["same_function_edits"] or result["new_refs_code"]:
+        return "READ"
+    if result["base_commits_same_files"] or result["new_refs_tests"]:
+        return "look"
+    return "quiet"
+
+
+def fetch_pull_requests(cache_dir, repo_slug, numbers, base_branch="main", since=None):
+    """Fetch the base branch and pull request heads of a public GitHub repository into a bare copy."""
+    d = os.path.join(cache_dir, repo_slug.replace("/", "__") + ".git")
+    if not os.path.isdir(d):
+        os.makedirs(cache_dir, exist_ok=True)
+        sh(["git", "init", "--bare", "-q", d])
+        sh(["git", "remote", "add", "origin", "https://github.com/%s.git" % repo_slug], cwd=d)
+    specs = ["+refs/heads/%s:refs/remotes/origin/%s" % (base_branch, base_branch)]
+    specs += ["+refs/pull/%d/head:refs/pr/%d" % (n, n) for n in numbers]
+    depth = ["--shallow-since=%s" % since] if since else []
+    sh(["git", "fetch", "-q", "--no-tags"] + depth + ["origin"] + specs, cwd=d)
+    return d
