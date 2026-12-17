@@ -1,6 +1,6 @@
 """pr-drift: checks to run before you send, or re-send, a pull request, and while it is open.
 
-  python3 -m prdrift drift --repo OWNER/NAME --pr 123 [--pr 456] [--base main] [--since 2026-01-01]
+  python3 -m prdrift drift --repo OWNER/NAME --pr 123 [--pr 456] [--base BRANCH] [--since 2026-01-01]
   python3 -m prdrift drift --local PATH --head REF [--base main]
   python3 -m prdrift leaks [--config my-private-words.json] FILE [FILE ...]   (or - for standard input)
   python3 -m prdrift owed --user LOGIN --repo OWNER/NAME [--repo ...] [--commented]
@@ -8,21 +8,29 @@
   python3 -m prdrift credit --user LOGIN --repo OWNER/NAME [--since 2026-01-01]
 
 owed, checks and credit read GitHub's API; set GITHUB_TOKEN for a higher rate limit.
+Exit status: 0 nothing to look at, 1 something to look at, 2 the tool could not run.
 """
-import argparse, json, os, sys
+import argparse, json, os, subprocess, sys, urllib.error
 from . import checks, credit, drift, leaks, owed
 from .github import GitHub
 
 CACHE = os.path.join(os.path.expanduser("~"), ".cache", "pr-drift")
 
 
+class UsageError(Exception):
+    pass
+
+
 def cmd_drift(a):
     rows = []
     if a.local:
-        rows.append((a.head, drift.scan(a.local, a.head, a.base, a.max_symbols)))
+        if not a.head:
+            raise UsageError("drift --local needs --head")
+        rows.append((a.head, drift.scan(a.local, a.head, a.base or "main", a.max_symbols)))
     else:
         if not a.repo or not a.pr:
-            raise SystemExit("drift needs --repo and at least one --pr, or --local and --head")
+            raise UsageError("drift needs --repo and at least one --pr, or --local and --head")
+        a.base = a.base or drift.default_branch(a.repo)
         repo = drift.fetch_pull_requests(a.cache, a.repo, a.pr, a.base, a.since)
         for n in sorted(a.pr):
             rows.append(("#%d" % n, drift.scan(repo, "refs/pr/%d" % n, "refs/remotes/origin/%s" % a.base, a.max_symbols)))
@@ -42,7 +50,8 @@ def cmd_drift(a):
                 print("           the base now calls     %s  at %s:%d  | %s" % (x["symbol"], x["file"], x["line"], x["text"]))
             if r["symbols_not_searched"]:
                 print("           %d changed functions were not searched (raise --max-symbols)" % r["symbols_not_searched"])
-    return 1 if any(drift.flag(r) in ("READ", "error") for _, r in rows) else 0
+    flags = [drift.flag(r) for _, r in rows]
+    return 2 if "error" in flags else 1 if "READ" in flags else 0
 
 
 def cmd_leaks(a):
@@ -112,11 +121,15 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="pr-drift", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd")
     d = sub.add_parser("drift", help="has the base branch changed what this pull request means?")
-    d.add_argument("--repo"); d.add_argument("--pr", type=int, action="append")
-    d.add_argument("--local"); d.add_argument("--head")
-    d.add_argument("--base", default="main"); d.add_argument("--since")
-    d.add_argument("--cache", default=CACHE); d.add_argument("--max-symbols", type=int, default=30)
-    d.add_argument("--json", action="store_true")
+    d.add_argument("--repo", help="a public GitHub repository, OWNER/NAME")
+    d.add_argument("--pr", type=int, action="append", help="a pull request number; repeat for more")
+    d.add_argument("--local", help="a clone on disk, in place of --repo")
+    d.add_argument("--head", help="with --local: the branch or commit to compare")
+    d.add_argument("--base", help="the base branch (default: the repository's default branch; main with --local)")
+    d.add_argument("--since", help="with --repo: fetch history from this date on (YYYY-MM-DD), not all of it")
+    d.add_argument("--cache", default=CACHE, help="where --repo keeps its copy of the history (default: %(default)s)")
+    d.add_argument("--max-symbols", type=int, default=30, help="how many changed functions to search for (default: %(default)s)")
+    d.add_argument("--json", action="store_true", help="print the full result as JSON")
     l = sub.add_parser("leaks", help="does this text hold something that should not be sent?")
     l.add_argument("--config"); l.add_argument("--json", action="store_true"); l.add_argument("files", nargs="+")
     o = sub.add_parser("owed", help="open issues and pull requests where someone else spoke last")
@@ -130,12 +143,23 @@ def main(argv=None):
     k.add_argument("--user", required=True); k.add_argument("--repo", required=True); k.add_argument("--since")
     k.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    if a.cmd == "drift":
-        return cmd_drift(a)
-    if a.cmd == "leaks":
-        return cmd_leaks(a)
-    if a.cmd in ("owed", "checks", "credit"):
-        return {"owed": cmd_owed, "checks": cmd_checks, "credit": cmd_credit}[a.cmd](a, GitHub())
+    try:
+        if a.cmd == "drift":
+            return cmd_drift(a)
+        if a.cmd == "leaks":
+            return cmd_leaks(a)
+        if a.cmd in ("owed", "checks", "credit"):
+            return {"owed": cmd_owed, "checks": cmd_checks, "credit": cmd_credit}[a.cmd](a, GitHub())
+    except UsageError as e:
+        sys.stderr.write("pr-drift: %s\n" % e)
+        return 2
+    except urllib.error.HTTPError as e:
+        sys.stderr.write("pr-drift: GitHub answered %d for %s%s\n" % (e.code, e.url.split("?")[0],
+                         "; set GITHUB_TOKEN or wait for the hourly limit" if e.code in (403, 429) else ""))
+        return 2
+    except (RuntimeError, OSError, urllib.error.URLError, subprocess.TimeoutExpired, ValueError) as e:
+        sys.stderr.write("pr-drift: %s\n" % str(e).strip().splitlines()[-1][:300])
+        return 2
     ap.print_help()
     return 2
 

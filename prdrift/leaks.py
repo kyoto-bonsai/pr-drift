@@ -11,7 +11,8 @@ GENERIC = [
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{40,}\b")),
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("secret_assignment", re.compile(r"(?i)\b(?:api[_-]?key|secret|password|passwd|token)\b\s*[:=]\s*['\"]?[A-Za-z0-9/+_\-]{16,}")),
+    ("secret_assignment", re.compile(r"(?i)\b(?:api[_-]?key|secret|password|passwd|pwd|token)\b\s*[:=]\s*"
+                                     r"(?:\"(?![$<{%])[^\"\s]{8,}\"|'(?![$<{%])[^'\s]{8,}'|[A-Za-z0-9/+_\-]{16,})")),
     ("home_path", re.compile(r"(?:/Users|/home)/[A-Za-z0-9._-]+/")),
     ("windows_home_path", re.compile(r"\b[A-Za-z]:\\Users\\[^\\\s]+\\")),
     ("private_ipv4", re.compile(r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b")),
@@ -29,8 +30,11 @@ def load_config(path):
 
 
 def mask(s):
-    """Show enough to find the hit, never the whole of it."""
-    return s if len(s) <= 4 else s[:2] + "*" * (len(s) - 4) + s[-2:]
+    """Show enough to find the hit, never the whole of it: the first and last two
+    characters of a long hit, only the first character of a short one."""
+    if len(s) < 16:
+        return s[:1] + "*" * (len(s) - 1)
+    return s[:2] + "*" * (len(s) - 4) + s[-2:]
 
 
 def scan_text(text, extra=(), name="<text>"):

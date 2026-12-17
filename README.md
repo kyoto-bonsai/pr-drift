@@ -17,9 +17,15 @@ Git warns you only when two changes touch the same lines. It stays silent when t
 `drift` looks for exactly that, using git alone. No model is involved.
 
 ```
-python3 -m prdrift drift --repo OWNER/NAME --pr 123
+python3 -m prdrift drift --repo OWNER/NAME --pr 123 [--pr 456]
 python3 -m prdrift drift --local path/to/clone --head my-branch
 ```
+
+`--base` names the branch your pull requests target. With `--repo` it defaults to the repository's default branch, which `drift` reads from GitHub with git; with `--local` it defaults to `main`.
+
+`--repo` fetches the base branch and each pull request's head into a copy of the history kept in `~/.cache/pr-drift/` (`--cache` moves it). The first run on a large repository downloads its whole history. `--since 2026-01-01` fetches only the history from that date on.
+
+`--max-symbols` sets how many changed functions are searched (30 by default), and `--json` prints the full result as JSON.
 
 For each pull request it prints one of three flags:
 
@@ -36,7 +42,7 @@ Sample output:
            the base now calls     PathToURL  at store/restore.go:4  | return PathToURL(p)
 ```
 
-A flag is a place to read, not a verdict. `READ` exits with status 1, so it can stop a script.
+A flag is a place to read, not a verdict.
 
 ## 2. Does this text hold something that should not be sent?
 
@@ -45,13 +51,13 @@ python3 -m prdrift leaks --config my-private-words.json patch.diff description.m
 git diff main | python3 -m prdrift leaks -
 ```
 
-Built in: private keys, GitHub and AWS tokens, assignments that look like secrets, home-folder paths, private network addresses, and email addresses (no-reply and example addresses are let through). Your own words, such as host names or client names, go in a file that you keep and this tool never ships:
+Built in: private keys, GitHub and AWS tokens, a key, secret, password or token given a value (a quoted value of 8 characters or more, or an unquoted one of 16 or more), home-folder paths, private network addresses, and email addresses (no-reply and example addresses are let through). Your own words, such as host names or client names, go in a file that you keep and this tool never ships:
 
 ```
 {"literals": ["internal-hostname", "Client Name"], "regexes": ["TICKET-[0-9]+"]}
 ```
 
-Hits are printed masked, so the scan's own output is safe to paste.
+Hits are printed masked: a long hit shows its first and last two characters, a short one only its first. Without `--config`, the summary line says that only the built-in patterns were tried.
 
 ## 3. Where do I owe a reply?
 
@@ -91,20 +97,27 @@ For each merged pull request you opened, it reads the commit the merge left on t
 
 ```
 #398    author    1a2b3c4d5e  merged 2026-11-29 by a-maintainer; squash or rebase commit by YOUR-LOGIN
-1 merged; 0 without your name
+#405    author    6f7e8d9c0b  merged 2026-12-02 by a-maintainer; merge commit; read your 3 commits
+2 merged; 0 without your name
 ```
 
 ## Install
 
-Python 3.9 or later and git. Nothing else. Clone the repository and run the commands above from its folder.
+Python 3.9 or later and git. Nothing else. Clone this repository and run the commands above from its folder.
 
 ```
-python3 -m unittest discover -s tests      # 22 tests, no network
+python3 -m unittest discover -s tests      # 29 tests, no network
 ```
 
 `owed`, `checks` and `credit` read GitHub's REST API. Without a token GitHub allows 60 requests an hour, which `owed` can use up on a busy repository. Set `GITHUB_TOKEN` to a token that can read public repositories; it is sent only to `api.github.com` and never printed.
 
-Every command exits 0 when there is nothing to look at and 1 when there is, so each can stop a script.
+Every command takes `--json`. Every command exits with one of three statuses, so each can stop a script:
+
+| Status | Meaning |
+|---|---|
+| 0 | Nothing to look at |
+| 1 | Something to look at: a `READ` flag, a hit, a reply owed, a red check, a merge without your name |
+| 2 | The tool could not run; one sentence on standard error says why |
 
 ## Limits
 
@@ -115,6 +128,7 @@ Every command exits 0 when there is nothing to look at and 1 when there is, so e
 - `leaks` finds patterns. It cannot know that a sentence gives away something private.
 - `--repo` fetches from GitHub over HTTPS and so works on public repositories. For a private one, use `--local`.
 - `owed` counts what people wrote, not what they asked. A comment that needs no answer is listed too.
+- `owed --commented` on a busy account lists every thread you have spoken on, and makes about three API requests per thread. Use a token, and start with one `--repo`.
 - `checks` can see only what GitHub's branch endpoint shows. If a project enforces a check some other way, the verdict is `unknown`, never `green`.
 - `credit` cannot see work that a maintainer landed in a commit of their own after closing your pull request unmerged. It reads merged pull requests only.
 

@@ -115,6 +115,21 @@ def flag(result):
     return "quiet"
 
 
+def parse_symref(ls_remote_output):
+    """The branch named by `git ls-remote --symref URL HEAD`, or None."""
+    m = re.search(r"^ref: refs/heads/(\S+)\s+HEAD$", ls_remote_output, re.M)
+    return m.group(1) if m else None
+
+
+def default_branch(repo_slug):
+    """A public GitHub repository's default branch, read with git (no API, no token)."""
+    out = sh(["git", "ls-remote", "--symref", "https://github.com/%s.git" % repo_slug, "HEAD"], timeout=120)
+    b = parse_symref(out)
+    if not b:
+        raise RuntimeError("could not read the default branch of %s; pass --base" % repo_slug)
+    return b
+
+
 def fetch_pull_requests(cache_dir, repo_slug, numbers, base_branch="main", since=None):
     """Fetch the base branch and pull request heads of a public GitHub repository into a bare copy."""
     d = os.path.join(cache_dir, repo_slug.replace("/", "__") + ".git")
@@ -125,5 +140,13 @@ def fetch_pull_requests(cache_dir, repo_slug, numbers, base_branch="main", since
     specs = ["+refs/heads/%s:refs/remotes/origin/%s" % (base_branch, base_branch)]
     specs += ["+refs/pull/%d/head:refs/pr/%d" % (n, n) for n in numbers]
     depth = ["--shallow-since=%s" % since] if since else []
-    sh(["git", "fetch", "-q", "--no-tags"] + depth + ["origin"] + specs, cwd=d)
+    try:
+        sh(["git", "fetch", "-q", "--no-tags"] + depth + ["origin"] + specs, cwd=d)
+    except RuntimeError as e:
+        m = re.search(r"couldn't find remote ref refs/(heads|pull)/(\S+)", str(e))
+        if m and m.group(1) == "heads":
+            raise RuntimeError("%s has no branch %s; pass --base with the branch your pull requests target" % (repo_slug, m.group(2)))
+        if m:
+            raise RuntimeError("%s has no pull request %s" % (repo_slug, m.group(2).split("/")[0]))
+        raise
     return d
