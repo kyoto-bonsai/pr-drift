@@ -1,11 +1,17 @@
-"""pr-drift: two checks to run before you send, or re-send, a pull request.
+"""pr-drift: checks to run before you send, or re-send, a pull request, and while it is open.
 
   python3 -m prdrift drift --repo OWNER/NAME --pr 123 [--pr 456] [--base main] [--since 2026-01-01]
   python3 -m prdrift drift --local PATH --head REF [--base main]
   python3 -m prdrift leaks [--config my-private-words.json] FILE [FILE ...]   (or - for standard input)
+  python3 -m prdrift owed --user LOGIN --repo OWNER/NAME [--repo ...] [--commented]
+  python3 -m prdrift checks --repo OWNER/NAME --pr 123 [--pr 456]
+  python3 -m prdrift credit --user LOGIN --repo OWNER/NAME [--since 2026-01-01]
+
+owed, checks and credit read GitHub's API; set GITHUB_TOKEN for a higher rate limit.
 """
 import argparse, json, os, sys
-from . import drift, leaks
+from . import checks, credit, drift, leaks, owed
+from .github import GitHub
 
 CACHE = os.path.join(os.path.expanduser("~"), ".cache", "pr-drift")
 
@@ -57,6 +63,51 @@ def cmd_leaks(a):
     return 1 if hits else 0
 
 
+def cmd_owed(a, gh):
+    rows = owed.scan(gh, a.user, a.repo, a.commented)
+    if a.json:
+        json.dump(rows, sys.stdout, indent=2); sys.stdout.write("\n")
+    else:
+        for r in rows:
+            print("%s#%-6d %-12s %s since you; last: %s (%s) at %s" % (r["repo"], r["number"], r["kind"], r["unanswered"],
+                  r["last_by"], r["last_kind"], r["last_at"]))
+            print("           %s" % r["title"][:100])
+        print("%d item(s) where someone else spoke last" % len(rows))
+    return 1 if rows else 0
+
+
+def cmd_checks(a, gh):
+    out, worst = [], 0
+    for n in a.pr:
+        r = checks.scan(gh, a.repo, n); r["verdict"] = checks.verdict(r); out.append(r)
+        worst = max(worst, {"green": 0, "waiting": 0, "unknown": 0, "red": 1}[r["verdict"]])
+    if a.json:
+        json.dump(out, sys.stdout, indent=2); sys.stdout.write("\n")
+    else:
+        for r in out:
+            print("#%-6d %-7s head %s on %s; %d required" % (r["pr"], r["verdict"], r["head"], r["base"], len(r["required"])))
+            for x in r["required"]:
+                if not x["passes"]:
+                    print("           required  %-9s %s" % (x["state"], x["name"]))
+            if not r["required_known"]:
+                print("           the base branch lists no required checks this reader can see")
+            for n in r["failing_not_required"]:
+                print("           failing, not required: %s" % n)
+    return worst
+
+
+def cmd_credit(a, gh):
+    rows = credit.scan(gh, a.user, a.repo, a.since)
+    if a.json:
+        json.dump(rows, sys.stdout, indent=2); sys.stdout.write("\n")
+    else:
+        for r in rows:
+            print("#%-6d %-9s %s  merged %s by %s; %s%s" % (r["pr"], r["credit"], r["commit"], (r["merged_at"] or "")[:10], r["merged_by"],
+                  r["note"], "" if r.get("on_base", True) else "; NOT in the base branch"))
+        print("%d merged; %d without your name" % (len(rows), sum(1 for r in rows if r["credit"] == "none")))
+    return 1 if any(r["credit"] == "none" or not r.get("on_base", True) for r in rows) else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="pr-drift", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd")
@@ -68,11 +119,23 @@ def main(argv=None):
     d.add_argument("--json", action="store_true")
     l = sub.add_parser("leaks", help="does this text hold something that should not be sent?")
     l.add_argument("--config"); l.add_argument("--json", action="store_true"); l.add_argument("files", nargs="+")
+    o = sub.add_parser("owed", help="open issues and pull requests where someone else spoke last")
+    o.add_argument("--user", required=True); o.add_argument("--repo", action="append", required=True)
+    o.add_argument("--commented", action="store_true", help="also items you commented on but did not open")
+    o.add_argument("--json", action="store_true")
+    c = sub.add_parser("checks", help="the base branch's required checks, and where a pull request stands on each")
+    c.add_argument("--repo", required=True); c.add_argument("--pr", type=int, action="append", required=True)
+    c.add_argument("--json", action="store_true")
+    k = sub.add_parser("credit", help="is your name on your merged work in the base branch?")
+    k.add_argument("--user", required=True); k.add_argument("--repo", required=True); k.add_argument("--since")
+    k.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if a.cmd == "drift":
         return cmd_drift(a)
     if a.cmd == "leaks":
         return cmd_leaks(a)
+    if a.cmd in ("owed", "checks", "credit"):
+        return {"owed": cmd_owed, "checks": cmd_checks, "credit": cmd_credit}[a.cmd](a, GitHub())
     ap.print_help()
     return 2
 
