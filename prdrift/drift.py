@@ -122,8 +122,9 @@ def uses(text, words):
     Code is tokens, so comments and spacing are not in it. A statement here runs from one `;`
     to the next inside one pair of braces, where `;` is also the semicolon Go adds at the end
     of a line, and it holds whole any `{ }` written inside it: a call that is handed a function
-    or a list is one statement with all of that. It is the same code however it is laid out
-    on lines (gosrc.code). A function declaration's signature is not a use of anything: its own
+    or a list is one statement with all of that. The semicolon before the `)` that closes a
+    group (`var ( ... )`) ends nothing, since it is there only when the `)` has a line of its
+    own. So a statement is the same code however it is laid out on lines (gosrc.code). A function declaration's signature is not a use of anything: its own
     name, and a result type that happens to share the name, are not calls. Its body counts, on
     the same line or not."""
     toks = gosrc.tokens(text)
@@ -147,7 +148,8 @@ def uses(text, words):
 
     for i, (line, t) in enumerate(toks):
         if t in gosrc.SEMICOLONS:
-            end(i)
+            if i + 1 == len(toks) or toks[i + 1][1] != ")":     # before `)` Go lets it be left out: it ends nothing
+                end(i)
         elif t == "{":
             level.append([i + 1, None])
         elif t == "}":

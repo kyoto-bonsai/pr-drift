@@ -65,12 +65,15 @@ def code(toks):
     """The texts of some tokens as one tuple that is the same for the same code, however it is
     laid out on lines: a semicolon Go added counts as one that was written, and what Go lets a
     writer leave out before a closing bracket is left out: a semicolon before `)` or `}`, and
-    the comma after the last item of a list, which a list broken over lines must have."""
+    the comma after the last item of a list, which a list broken over lines must have. A
+    number is spelled as gofmt spells it (`0X1F` as `0x1F`, `1E3` as `1e3`)."""
     out = []
     for _, t in toks:
         if t in (")", "]", "}"):
             while out and (out[-1] == "," or (out[-1] == ";" and t != "]")):
                 out.pop()
+        elif t[0].isdigit() or (t[0] == "." and len(t) > 1 and t[1].isdigit()):
+            t = "0x" + t[2:].replace("P", "p") if t[:2] in ("0x", "0X") else t.lower()
         out.append(";" if t == AUTO else t)
     while out and out[-1] in (";", ","):
         out.pop()

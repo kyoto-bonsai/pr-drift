@@ -210,6 +210,12 @@ class Drift(unittest.TestCase):
             (RESTORE, RESTORE.replace("(p)", "(\n\t\tp,\n\t)")),                            # the argument on a line of its own
             (RESTORE, one),                                                                 # folded onto one line
             (RESTORE, RESTORE.replace("\n", "\r\n")),                                       # CRLF line ends
+            (RESTORE + '\nvar (baseURL = PathToURL("docs"))\n',                             # a group opened by gofmt:
+             RESTORE + '\nvar (\n\tbaseURL = PathToURL("docs")\n)\n'),                      # its `)` on a line of its own
+            (RESTORE + '\nvar (\n\tn       = 1\n\tbaseURL = PathToURL("docs")\n)\n',        # and folded again, the
+             RESTORE + '\nvar (n = 1; baseURL = PathToURL("docs"))\n'),                     # last of two in a group
+            (RESTORE.replace("\treturn", "\tn := 0XFF; _ = n\n\treturn"),                    # statements gofmt puts on
+             RESTORE.replace("\treturn", "\tn := 0xFF\n\t_ = n\n\treturn")),                  # lines of their own
         )
         for n, (old, new) in enumerate(cases):
             if n:
@@ -503,6 +509,8 @@ class Parsing(unittest.TestCase):
         self.assertEqual(gosrc.code(gosrc.tokens(one)), gosrc.code(gosrc.tokens(opened)))       # the same code, laid out again
         self.assertEqual(gosrc.code(gosrc.tokens("var (\n\ta = 1\n)\n")), gosrc.code(gosrc.tokens("var (a = 1)")))
         self.assertNotEqual(gosrc.code(gosrc.tokens("a\nb")), gosrc.code(gosrc.tokens("a b")))  # a line end that ends a statement is code
+        self.assertEqual(gosrc.code(gosrc.tokens("x := 0X1P-2 + 1E3 + 0B11 + 0XAbC")), gosrc.code(gosrc.tokens("x := 0x1p-2 + 1e3 + 0b11 + 0xAbC")))
+        self.assertNotEqual(gosrc.code(gosrc.tokens("x := 0xABC")), gosrc.code(gosrc.tokens("x := 0xabd")))
 
     def test_a_signature_runs_from_func_to_the_brace_that_opens_the_body(self):
         src = ("package p\n\nfunc (s *Store[K, V]) Get(k K) V { return s.Get(k) }\n\nvar f = func(a int) R[int] { return 0 }\n\n"
