@@ -1,7 +1,8 @@
 // What Go's own parser and scanner say about every Go file under a folder: each top-level
 // function (name, receiver type, first and last line, the line its name is on, and which token
-// opens its body), the file with every comment replaced by spaces, and the file's tokens with the
-// line each begins on.
+// opens its body), and the file's tokens with the line each begins on, the semicolons Go adds by
+// itself among them. Comments are not tokens, so a comment read as code, or code read as a
+// comment, shows as a difference in the tokens.
 // One JSON object per file on standard output; verify/compare.py reads them and compares
 // each with what prdrift/gosrc.py finds. Files Go cannot parse are passed on with their error.
 package main
@@ -27,7 +28,6 @@ type function struct {
 type file struct {
 	Path     string
 	Funcs    []function
-	Stripped string
 	TokLines []int
 	TokTexts []string
 	Err      string
@@ -67,7 +67,7 @@ func main() {
 			return nil
 		}
 		fset := token.NewFileSet()
-		parsed, err := parser.ParseFile(fset, p, src, parser.ParseComments)
+		parsed, err := parser.ParseFile(fset, p, src, parser.SkipObjectResolution)
 		out := file{Path: p}
 		if err != nil {
 			out.Err = err.Error()
@@ -90,25 +90,8 @@ func main() {
 					fset.PositionFor(fd.Name.Pos(), false).Line, -1, body})
 			}
 		}
-		var b []rune
-		last, tf := 0, fset.File(parsed.Pos())
-		for _, group := range parsed.Comments {
-			for _, c := range group.List {
-				start, end := tf.Offset(c.Pos()), tf.Offset(c.End())
-				b = append(b, []rune(string(src[last:start]))...)
-				for _, r := range string(src[start:end]) {
-					if r == '\n' {
-						b = append(b, '\n')
-					} else {
-						b = append(b, ' ')
-					}
-				}
-				last = end
-			}
-		}
-		out.Stripped = string(append(b, []rune(string(src[last:]))...))
-		// The tokens, as Go's scanner gives them. A semicolon the scanner adds at a line's end is
-		// not in the file, so it is left out.
+		// The tokens, as Go's scanner gives them, the semicolons it adds at a line's end included
+		// (their text is a line feed).
 		set := token.NewFileSet()
 		var s scanner.Scanner
 		tf2 := set.AddFile(p, set.Base(), len(src))
@@ -118,9 +101,6 @@ func main() {
 			pos, tok, lit := s.Scan()
 			if tok == token.EOF {
 				break
-			}
-			if tok == token.SEMICOLON && lit == "\n" {
-				continue
 			}
 			if lit == "" {
 				lit = tok.String()

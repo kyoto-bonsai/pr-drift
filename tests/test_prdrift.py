@@ -2,7 +2,7 @@
 
 The drift tests build a small git repository in a temporary folder. No network.
 """
-import contextlib, io, json, os, re, shutil, stat, subprocess, sys, tempfile, unittest
+import collections, contextlib, io, json, os, re, shutil, stat, subprocess, sys, tempfile, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -78,6 +78,12 @@ def remove(path):
 
 def write(repo, name, text):
     with open(os.path.join(repo, name), "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def exact(repo, name, text):
+    """Write text with the line ends it has, on any system."""
+    with open(os.path.join(repo, name), "w", encoding="utf-8", newline="") as f:
         f.write(text)
 
 
@@ -186,6 +192,64 @@ class Drift(unittest.TestCase):
         r = self.second_caller(RESTORE + wrapper)
         self.assertEqual((drift.flag(r), self.refs(r)), ("READ", [("PathToURL", "restore.go", 9)]))
 
+    def relaid(self, old, new, pr=URL_PR, pr_file="url.go"):
+        """restore.go is `old` where the pull request branches, and `new` on the base afterwards."""
+        git(self.repo, "config", "core.autocrlf", "false")       # the bytes written are the bytes compared
+        exact(self.repo, "restore.go", old); git(self.repo, "add", "."); git(self.repo, "commit", "-q", "-m", "restore.go")
+        git(self.repo, "checkout", "-q", "-b", "change")
+        exact(self.repo, pr_file, pr); git(self.repo, "add", "."); git(self.repo, "commit", "-q", "-m", "the pull request")
+        git(self.repo, "checkout", "-q", "main")
+        exact(self.repo, "restore.go", new); git(self.repo, "add", "."); git(self.repo, "commit", "-q", "-m", "the base moves")
+        return drift.scan(self.repo, "change", "main")
+
+    def test_code_laid_out_again_is_not_a_new_reference(self):
+        one = "package store\n\nfunc RestoreSource(p string) string { return PathToURL(p) }\n"
+        cases = (
+            (one, RESTORE.replace("\treturn", "\t// Keep the full path.\n\treturn")),      # a one-line function opened up
+            (RESTORE, RESTORE.replace("(p)", "( /* paths are\n\t\tabsolute */p)")),         # a comment over two lines inside the call
+            (RESTORE, RESTORE.replace("(p)", "(\n\t\tp,\n\t)")),                            # the argument on a line of its own
+            (RESTORE, one),                                                                 # folded onto one line
+            (RESTORE, RESTORE.replace("\n", "\r\n")),                                       # CRLF line ends
+        )
+        for n, (old, new) in enumerate(cases):
+            if n:
+                self.tearDown(); self.setUp()
+            r = self.relaid(old, new)
+            self.assertEqual((n, drift.flag(r), r["new_refs_code"]), (n, "quiet", []))
+
+    def test_code_changed_while_it_is_laid_out_again_is_a_new_reference(self):
+        r = self.relaid(RESTORE, RESTORE.replace("(p)", "(\n\t\tp + \"/\",\n\t)"))
+        self.assertEqual((drift.flag(r), self.refs(r)), ("READ", [("PathToURL", "restore.go", 4)]))
+
+    def test_a_call_changed_after_a_brace_inside_it_is_a_new_reference(self):
+        # The call is handed a function and a list; what changes comes after their closing braces.
+        old = ("package store\n\nfunc RestoreSource(p string) string {\n"
+               "\treturn PathToURL(pick(func() string { return p }, []string{p}))\n}\n")
+        r = self.relaid(old, old.replace("[]string{p}))", "[]string{p}, 1))"))
+        self.assertEqual((drift.flag(r), self.refs(r)), ("READ", [("PathToURL", "restore.go", 4)]))
+
+    def test_a_second_caller_is_new_however_the_first_is_laid_out(self):
+        preview = "\nfunc PreviewSource(p string) string { return PathToURL(p) }\n"
+        r = self.relaid(RESTORE, RESTORE.replace("(p)", "(\n\t\tp,\n\t)") + preview)       # the first re-laid, a second added
+        self.assertEqual((drift.flag(r), self.refs(r)), ("READ", [("PathToURL", "restore.go", 9)]))
+
+    def test_a_statement_that_grows_elsewhere_keeps_its_old_call(self):
+        # The line that holds the name is unchanged, so the call on it is the old one.
+        table = RESTORE + "\nvar table = map[string]string{\n\t\"a\": PathToURL(\"a\"),\n}\n"
+        r = self.relaid(table, table.replace("\n}\n", "\n\t\"b\": \"plain\",\n}\n"))
+        self.assertEqual((drift.flag(r), r["new_refs_code"]), ("quiet", []))
+        self.tearDown(); self.setUp()
+        switch = "package store\n\nfunc Pick(p string) string {\n\tswitch p {\n\tcase \"a\":\n\t\treturn PathToURL(p)\n\t}\n\treturn p\n}\n"
+        r = self.relaid(switch, switch.replace("\t\treturn PathToURL", "\t\tp += \"/\"\n\t\treturn PathToURL"))
+        self.assertEqual((drift.flag(r), r["new_refs_code"]), ("quiet", []))
+
+    def test_line_ends_changed_inside_a_raw_string_are_not_an_edit(self):
+        # Go drops a carriage return inside a raw string, so the function is the same code.
+        raw = "package store\n\nfunc Template() string {\n\treturn `first\nsecond`\n}\n"
+        r = self.relaid(raw, raw.replace("\n", "\r\n"), pr=raw.replace("first", "changed"), pr_file="restore.go")
+        self.assertEqual((r["symbols"], r["same_function_edits"], r["new_refs_code"]), (["Template"], [], []))
+        self.assertNotEqual(drift.flag(r), "READ")
+
     def test_a_method_named_like_its_result_type_is_not_a_reference(self):
         # `Addr() net.Addr` and `Client() *http.Client` are everyday Go; a signature holds no call.
         lib = "package store\n\ntype Addr struct{}\n\ntype Conn struct{}\n\nfunc (c *Conn) Addr() Addr {\n\treturn Addr{}\n}\n"
@@ -193,8 +257,9 @@ class Drift(unittest.TestCase):
         r = self.lib_case(lib, lib.replace("return Addr{}", "var a Addr\n\treturn a"), "mock.go", mock)
         self.assertEqual((r["symbols"], self.refs(r)), (["Addr"], []))
         words = {"Addr": re.compile(r"(?<!\w)Addr(?!\w)")}
-        named = drift.uses(mock + "\nfunc (Mock) Peer() Addr { return Addr{} }\n", words)[1]
-        self.assertEqual(sorted(named["Addr"]), [11])             # only the use in a body, on the last line
+        found = drift.uses(mock + "\nfunc (Mock) Peer() Addr { return Addr{} }\n", words)
+        self.assertEqual([(u.line, u.row, u.owner) for u in found],     # only the use in a body, on the last line
+                         [(11, ("func", "(", "Mock", ")", "Peer", "(", ")", "Addr", "{", "return", "Addr", "{", "}", "}"), ("Mock", "Peer"))])
 
     def test_the_name_is_matched_wherever_code_uses_it(self):
         # A stated limit: by name. An interface that asks for the method, a value, a function kept in a variable.
@@ -402,26 +467,42 @@ class Parsing(unittest.TestCase):
             ("last", "", 40, 40),
         ])
 
-    def test_comments_are_taken_out_and_code_is_kept(self):
-        lines = gosrc.strip(GO_FILE).split("\n")
-        self.assertEqual(lines[5].strip(), "")                                   # prose inside /* */
-        self.assertEqual(lines[6].strip(), "")                                   # a func line inside /* */
-        self.assertEqual(lines[11].rstrip(), "\t*dst = PathToURL(p)")            # a pointer assigned, its comment gone
-        self.assertIn("/*not a comment*/", lines[12])                            # inside a string
-        self.assertIn("// still raw", lines[12])                                 # inside a raw string
-        self.assertEqual(len(gosrc.strip(GO_FILE)), len(GO_FILE))                # nothing moves
-        self.assertEqual(gosrc.strip('x := \'"\' // q "\n'), 'x := \'"\'       \n')
-        self.assertEqual(gosrc.strip("a /* open\nto the end"), "a        \n          ")
+    def test_comments_are_left_out_and_code_is_kept(self):
+        lines = collections.defaultdict(list)
+        for n, t in gosrc.tokens(GO_FILE):
+            lines[n].append(t)
+        self.assertEqual((lines[6], lines[7]), ([], []))                         # prose and a func line inside /* */
+        self.assertEqual(lines[12], ["*", "dst", "=", "PathToURL", "(", "p", ")", "\n"])   # a pointer assigned, its comment gone
+        self.assertTrue(any("/*not a comment*/" in t for t in lines[13]))        # inside a string
+        self.assertTrue(any("// still raw" in t for t in lines[13]))             # inside a raw string
+        self.assertEqual([t for _, t in gosrc.tokens('x := \'"\' // q "\n')], ["x", ":=", "\'\"\'", "\n"])
+        self.assertEqual([t for _, t in gosrc.tokens("a /* open\nto the end")], ["a", "\n"])
 
     def test_tokens_are_go_s_tokens(self):
         def texts(src):
             return [t for _, t in gosrc.tokens(src)]
-        self.assertEqual(texts("x &^= 1<<3 // c\nch <- .5e-3i"), ["x", "&^=", "1", "<<", "3", "ch", "<-", ".5e-3i"])
-        self.assertEqual(texts("0xe+1 0x1p-2 1e+5 a...b"), ["0xe", "+", "1", "0x1p-2", "1e+5", "a", "...", "b"])   # e is a digit in 0xe
-        self.assertEqual(texts('f( /* in */ "a // b", \'"\', `c\nd` )'), ["f", "(", '"a // b"', ",", "'\"'", ",", "`c\nd`", ")"])
-        self.assertEqual(gosrc.tokens("\ufeffpackage p\n\n/* two\nlines */ var x = 1\n"), [(1, "package"), (1, "p"), (4, "var"), (4, "x"), (4, "="), (4, "1")])
+        self.assertEqual(texts("x &^= 1<<3 // c\nch <- .5e-3i"), ["x", "&^=", "1", "<<", "3", "\n", "ch", "<-", ".5e-3i", "\n"])
+        self.assertEqual(texts("0xe+1 0x1p-2 1e+5 a...b"), ["0xe", "+", "1", "0x1p-2", "1e+5", "a", "...", "b", "\n"])   # e is a digit in 0xe
+        self.assertEqual(texts('f( /* in */ "a // b", \'"\', `c\nd` )'), ["f", "(", '"a // b"', ",", "'\"'", ",", "`c\nd`", ")", "\n"])
+        self.assertEqual(gosrc.tokens("\ufeffpackage p\n\n/* two\nlines */ var x = 1\n"),
+                         [(1, "package"), (1, "p"), (1, "\n"), (4, "var"), (4, "x"), (4, "="), (4, "1"), (4, "\n")])
         # The same code, however it is spaced and commented, is the same tokens.
         self.assertEqual(texts("return PathToURL( /* path */ p)  // note"), texts("return PathToURL(p)"))
+
+    def test_go_s_own_semicolons_and_line_ends(self):
+        def texts(src):
+            return [t for _, t in gosrc.tokens(src)]
+        # Go ends a statement at a line's end after a name, a literal, a closing bracket and a few words.
+        self.assertEqual(texts("x := f(\n\ta,\n)\nreturn\nif x {\n}\ni++\n"),
+                         ["x", ":=", "f", "(", "a", ",", ")", "\n", "return", "\n", "if", "x", "{", "}", "\n", "i", "++", "\n"])
+        self.assertEqual(gosrc.tokens("x /* one\ntwo */ = 1"), [(1, "x"), (1, "\n"), (2, "="), (2, "1"), (2, "\n")])   # a comment over a line end is one
+        self.assertEqual(texts("a := `one\r\ntwo`\r\n"), ["a", ":=", "`one\ntwo`", "\n"])          # Go drops the carriage return
+        one = "func a() string { return PathToURL(p) }\n"
+        opened = "func a() string {\n\t// why\n\treturn PathToURL( /* the\n\t\tpath */ p,\n\t)\n}\n"
+        self.assertNotEqual(texts(one), texts(opened))
+        self.assertEqual(gosrc.code(gosrc.tokens(one)), gosrc.code(gosrc.tokens(opened)))       # the same code, laid out again
+        self.assertEqual(gosrc.code(gosrc.tokens("var (\n\ta = 1\n)\n")), gosrc.code(gosrc.tokens("var (a = 1)")))
+        self.assertNotEqual(gosrc.code(gosrc.tokens("a\nb")), gosrc.code(gosrc.tokens("a b")))  # a line end that ends a statement is code
 
     def test_a_signature_runs_from_func_to_the_brace_that_opens_the_body(self):
         src = ("package p\n\nfunc (s *Store[K, V]) Get(k K) V { return s.Get(k) }\n\nvar f = func(a int) R[int] { return 0 }\n\n"
@@ -435,9 +516,15 @@ class Parsing(unittest.TestCase):
             ("Map", 7, "{", ["{", "return", "x"]),               # results over three lines
             ("Wait", 13, "{", ["{", "return", "nil"]),            # struct{} in the result is not the body
             ("Shape", 15, "{", ["{", "return", "nil"]),           # neither is interface{ ... }
-            ("sqrt", 17, None, ["func", "After", "("]),           # no body: it ends with its line
-            ("After", 19, "{", ["{", "}"]),
+            ("sqrt", 17, None, ["\n", "func", "After"]),          # no body: it ends where its statement ends
+            ("After", 19, "{", ["{", "}", "\n"]),
         ])
+
+    def test_a_declaration_is_a_func_that_opens_a_statement(self):
+        # Shapes gofmt would join, read as Go reads them.
+        src = ("package p\n\nvar makeURL =\nfunc(p string) func() string { return func() string { return PathToURL(p) } }\n\n"
+               "func Wrap() *\nStore { return nil }\n\nfunc (s *Store) Close() error {\n\treturn nil\n}\n")
+        self.assertEqual(gosrc.functions(src), [("Wrap", "", 6, 7), ("Close", "Store", 9, 11)])
 
 
 class Leaks(unittest.TestCase):
