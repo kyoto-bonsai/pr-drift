@@ -21,8 +21,9 @@ FUNC_ADDED = re.compile(r"\+func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)")
 
 
 def sh(args, cwd=None, check=True, timeout=3600):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")  # never wait on a password prompt
     r = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       universal_newlines=True, timeout=timeout)
+                       universal_newlines=True, timeout=timeout, env=env)
     if check and r.returncode != 0:
         raise RuntimeError("%s -> rc %d: %s" % (" ".join(args)[:160], r.returncode, r.stderr[-300:]))
     return r.stdout
@@ -121,9 +122,22 @@ def parse_symref(ls_remote_output):
     return m.group(1) if m else None
 
 
+NO_REPO = re.compile(r"(?i)repository '[^']*' not found|could not read Username|terminal prompts disabled|Authentication failed")
+
+
+def not_public(repo_slug, err):
+    """One sentence for a repository GitHub will not show without a sign-in, or None."""
+    if NO_REPO.search(str(err)):
+        return RuntimeError("%s is not a public repository on GitHub; for a private one, clone it and use --local" % repo_slug)
+    return None
+
+
 def default_branch(repo_slug):
     """A public GitHub repository's default branch, read with git (no API, no token)."""
-    out = sh(["git", "ls-remote", "--symref", "https://github.com/%s.git" % repo_slug, "HEAD"], timeout=120)
+    try:
+        out = sh(["git", "ls-remote", "--symref", "https://github.com/%s.git" % repo_slug, "HEAD"], timeout=120)
+    except RuntimeError as e:
+        raise not_public(repo_slug, e) or e
     b = parse_symref(out)
     if not b:
         raise RuntimeError("could not read the default branch of %s; pass --base" % repo_slug)
@@ -148,5 +162,5 @@ def fetch_pull_requests(cache_dir, repo_slug, numbers, base_branch="main", since
             raise RuntimeError("%s has no branch %s; pass --base with the branch your pull requests target" % (repo_slug, m.group(2)))
         if m:
             raise RuntimeError("%s has no pull request %s" % (repo_slug, m.group(2).split("/")[0]))
-        raise
+        raise not_public(repo_slug, e) or e
     return d

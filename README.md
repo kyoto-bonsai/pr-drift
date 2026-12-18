@@ -103,10 +103,18 @@ For each merged pull request you opened, it reads the commit the merge left on t
 
 ## Install
 
-Python 3.9 or later and git. Nothing else. Clone this repository and run the commands above from its folder.
+Python 3.9 or later and git. Nothing else.
 
 ```
-python3 -m unittest discover -s tests      # 29 tests, no network
+git clone https://github.com/kyoto-bonsai/pr-drift.git
+cd pr-drift
+python3 -m prdrift --help
+```
+
+Run the commands above from that folder.
+
+```
+python3 -m unittest discover -s tests      # 34 tests, no network
 ```
 
 `owed`, `checks` and `credit` read GitHub's REST API. Without a token GitHub allows 60 requests an hour, which `owed` can use up on a busy repository. Set `GITHUB_TOKEN` to a token that can read public repositories; it is sent only to `api.github.com` and never printed.

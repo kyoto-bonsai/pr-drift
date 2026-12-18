@@ -51,7 +51,7 @@ def scan(gh, user, repo, since=None):
             own = gh.pages("/repos/%s/pulls/%d/commits" % (repo, it["number"]))
             who = [credited_in(x, user, names, uid) for x in own]
             row["credit"] = "author" if "author" in who else ("co-author" if "co-author" in who else "none")
-            row["note"] = "merge commit; read your %d commits" % len(own)
+            row["note"] = "merge commit; read your %d commit%s" % (len(own), "" if len(own) == 1 else "s")
         else:
             row["credit"] = credited_in(c, user, names, uid) or "none"
             row["note"] = "squash or rebase commit by %s" % ((c.get("author") or {}).get("login") or c["commit"]["author"]["name"])

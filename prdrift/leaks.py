@@ -22,10 +22,25 @@ ALLOWED_EMAIL = re.compile(r"(?i)@(?:users\.noreply\.github\.com|example\.(?:com
 
 
 def load_config(path):
-    with open(path, encoding="utf-8") as f:
-        cfg = json.load(f)
+    """The private word list: {"literals": [...], "regexes": [...]}. A list that cannot
+    be read stops with a ValueError that names the file."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except OSError as e:
+        raise ValueError("--config %s could not be read (%s)" % (path, e.strerror or e))
+    except ValueError as e:
+        raise ValueError("--config %s is not valid JSON (%s)" % (path, e))
+    if not isinstance(cfg, dict):
+        raise ValueError('--config %s must be a JSON object with "literals" and "regexes" lists' % path)
     pats = [("private_word", re.compile(re.escape(w), re.I)) for w in cfg.get("literals", []) if w]
-    pats += [("private_pattern", re.compile(r)) for r in cfg.get("regexes", []) if r]
+    for r in cfg.get("regexes", []):
+        if not r:
+            continue
+        try:
+            pats.append(("private_pattern", re.compile(r)))
+        except re.error as e:
+            raise ValueError("--config %s: the pattern %r does not compile (%s)" % (path, r, e))
     return pats
 
 

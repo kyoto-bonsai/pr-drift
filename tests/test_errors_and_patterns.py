@@ -62,3 +62,56 @@ class SecretPattern(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WordListAndRepositoryErrors(unittest.TestCase):
+    """From the second clean test: an error names the file or the repository."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.target = os.path.join(self.dir.name, "patch.diff")
+        with open(self.target, "w", encoding="utf-8") as f:
+            f.write("hello\n")
+
+    def config(self, text):
+        p = os.path.join(self.dir.name, "words.json")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        return p
+
+    def test_a_missing_word_list_names_the_file(self):
+        missing = os.path.join(self.dir.name, "nope.json")
+        rc, _, err = run(["leaks", "--config", missing, self.target])
+        self.assertEqual(rc, 2)
+        self.assertIn("--config %s could not be read" % missing, err)
+
+    def test_a_malformed_word_list_names_the_file(self):
+        p = self.config("{literals: []}")
+        rc, _, err = run(["leaks", "--config", p, self.target])
+        self.assertEqual(rc, 2)
+        self.assertIn("--config %s is not valid JSON" % p, err)
+        self.assertNotIn("Traceback", err)
+
+    def test_a_pattern_that_does_not_compile_is_named(self):
+        p = self.config('{"regexes": ["abc("]}')
+        rc, _, err = run(["leaks", "--config", p, self.target])
+        self.assertEqual(rc, 2)
+        self.assertIn("'abc(' does not compile", err)
+
+    def test_a_repository_that_is_not_public_is_said_plainly(self):
+        git_text = RuntimeError("git ls-remote ... -> rc 128: remote: Repository not found.\n"
+                               "fatal: repository 'https://github.com/o/r.git/' not found")
+        with mock.patch.object(drift, "sh", side_effect=git_text):
+            with self.assertRaises(RuntimeError) as c:
+                drift.default_branch("o/r")
+        self.assertEqual(str(c.exception),
+                         "o/r is not a public repository on GitHub; for a private one, clone it and use --local")
+
+    def test_other_git_failures_keep_their_own_words(self):
+        other = RuntimeError("git ls-remote ... -> rc 128: fatal: unable to access: Could not resolve host")
+        with mock.patch.object(drift, "sh", side_effect=other):
+            with self.assertRaises(RuntimeError) as c:
+                drift.default_branch("o/r")
+        self.assertIs(c.exception, other)
