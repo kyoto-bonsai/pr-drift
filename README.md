@@ -132,10 +132,10 @@ python3 -m prdrift --help
 Run the commands above from that folder.
 
 ```
-python3 -m unittest discover -s tests      # 81 tests, no network
+python3 -m unittest discover -s tests      # 95 tests, no network
 ```
 
-The tool needs no Go. If you have Go, this compares what `drift` reads in a Go project's files (its functions and its comments) with what Go's own parser reads, and exits 1 on any difference:
+The tool needs no Go. If you have Go, this compares what `drift` reads in a Go project's files (its functions, where each signature ends, its comments and its tokens) with what Go's own parser and scanner read, and exits 1 on any difference:
 
 ```
 (cd verify && go run . /path/to/a/go/project) | python3 verify/compare.py
@@ -153,12 +153,12 @@ Every command takes `--json`. Every command exits with one of three statuses, so
 
 ## Limits
 
-- `drift` reads Go source only, and only functions: those a file declares with `func` at its top level, methods included. A function is changed when a line between its `func` line and its last line is changed, or when the pull request adds, removes or renames it; a removed or renamed function is searched under its old name. A change to a type, a constant, a variable, an import or a comment outside a function is not read, and a function kept in a variable (`var f = func() {}`) is not found. Test files count only as places where a new reference can appear. On a project in another language every pull request is `unread`.
-- Comments, strings and braces are read by Go's rules, not guessed from how a line begins. This was compared with Go's own parser on 18 December 2026, on cli/cli at commit e76c5f02e3 (1,137 files, 7,383 functions) and on the Go 1.26.5 standard library (the 7,665 files its parser accepts, 88,299 functions): the functions found, each with its first and last line, and the comments removed were the same, with no difference. `verify/` repeats the comparison on any Go project (see Install).
+- `drift` reads Go source only, and only functions: those a file declares with `func` at its top level, methods included. A function is changed when its code differs, in its signature or its body. Code is compared as Go's tokens, so a change to comments or spacing alone is no change, and neither is moving a function within its file. A function the pull request adds, removes or renames is changed too; a removed or renamed one is searched under its old name. A change to a type, a constant, a variable or an import is not read, and a function kept in a variable (`var f = func() {}`) is not found. Test files count only as places where a new reference can appear. On a project in another language every pull request is `unread`.
+- Go is read by its own lexical rules, not guessed from how a line begins: comments, strings, tokens, and where each function's signature ends and its body begins. This was compared with Go's own parser and scanner on 18 December 2026, on cli/cli at commit e76c5f02e3 (1,137 files, 7,383 functions, 1,766,477 tokens) and on the Go 1.26.5 standard library (the 7,665 files its parser accepts, 88,299 functions, 15,408,979 tokens): every function with its first and last line, every signature's end, every comment and every token was the same, with no difference. `verify/` runs the same check on any Go project (see Install).
 - Names shorter than four letters, very common names such as `Get` or `Run`, and names that begin with `Test`, `Benchmark`, `Example` or `Fuzz` are not searched: every hit would be noise. The output names the changed functions it skipped for this reason, and when it could search none the flag is `unread`.
 - Of the names left, it searches at most 30 per pull request unless you raise `--max-symbols`, and it says how many it left out.
-- A reference is matched by name, as a whole word, in code: a different function with the same name in another package is flagged too, and so is the name inside a string. Words in a comment are not a reference, and neither is a declaration of a function with that name.
-- A reference is new when the base branch has more copies of that line of code, in that file, than it had where your branch began; a second caller written exactly like the first counts. A line only moved within its file is not new, a file git sees as renamed is compared with the file it was, and editing only the comment beside a call does not make the call new.
+- A reference is matched by name, as a whole word. Anything else in code with the same name is flagged too (a function in another package, a type, a field), and so is the name inside a string. Words in a comment are not a reference. Neither is the signature of a function declaration (its receiver, name, parameters and result types), where no call can stand: a second function declared with the same name is not flagged by its declaration. A declaration's body counts, on the same line or not.
+- A reference is known by the line that holds the name, compared as tokens, so comments and spacing play no part. It is new when the base branch has more copies of that line of code, in that file, than it had where your branch began: a second caller written exactly like the first counts, and so does a line that already named the function and was edited. A line only moved within its file is not new, and a file git sees as renamed is compared with the file it was; a call moved to another file is new there. When a call runs over several lines, a change on its other lines is not seen.
 - Two functions are the same function when they have the same name and, for methods, the same receiver type, in the same file as it was where your branch began.
 - `leaks` finds patterns and the words on your list. It cannot know that a sentence gives away something private, and no hit does not mean no secret.
 - `--repo` fetches from GitHub over HTTPS and so works on public repositories. For a private one, use `--local`.

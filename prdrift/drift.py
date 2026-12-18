@@ -6,7 +6,8 @@ pull request rewrites, in a file the pull request does not touch: there is
 nothing for it to combine. This module looks for that, with git alone and no model.
 
 Go source only, for now. The functions are the ones a file declares with `func`
-at its top level, and comments are told from code by Go's own rules (gosrc.py).
+at its top level. Code is compared as Go's tokens (gosrc.py), so comments and
+spacing never make a change or a reference.
 A pull request in which no function can be searched is flagged "unread", never
 "quiet". A flag is a place to read, not a verdict.
 """
@@ -22,9 +23,6 @@ STOP = {
     "Unwrap", "Commit",
 }
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
-EVERY_LINE = [(1, 10 ** 9)]
-
-
 def sh(args, cwd=None, check=True, timeout=3600):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")  # never wait on a password prompt
     r = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -64,34 +62,45 @@ def blob(repo, rev, path):
     return raw(["git", "cat-file", "blob", "%s:%s" % (rev, path)], repo)
 
 
-def changed_ranges(repo, a, old, b, new):
-    """The lines git's diff of one file changes: ([(first, last)] in a's copy, the same in b's copy)."""
-    if old is None or new is None:
-        return ([] if old is None else EVERY_LINE), ([] if new is None else EVERY_LINE)
+def changed_blocks(repo, a, old, b, new):
+    """The blocks of lines git's diff of one file replaces: [((first, last) in a's copy, (first,
+    last) in b's copy)]. A side with no lines in a block has last below first."""
+    if old is None:
+        return [((1, 0), (1, 10 ** 9))]
     out = raw(["git", "diff", "-U0", "--no-color", "--no-ext-diff", "%s:%s" % (a, old), "%s:%s" % (b, new)], repo)
-    before, after = [], []
+    blocks = []
     for m in HUNK.finditer(out):
-        for first, count, ranges in ((m.group(1), m.group(2), before), (m.group(3), m.group(4), after)):
-            count = 1 if count is None else int(count)
-            if count:
-                ranges.append((int(first), int(first) + count - 1))
-    return before, after
+        first, count, first2, count2 = (1 if g is None else int(g) for g in m.groups())
+        blocks.append(((first, first + count - 1), (first2, first2 + count2 - 1)))
+    return blocks
+
+
+def bodies(text):
+    """(receiver type, name) -> the code of each function a Go file declares under that name, as
+    tokens. Comments and spacing are not in it, so two versions of a function are the same code
+    exactly when these are equal. A list, because a file may declare `init` more than once."""
+    toks = gosrc.tokens(text)
+    out, k = collections.defaultdict(list), 0
+    for name, receiver, first, last in gosrc.functions(text):
+        while k < len(toks) and toks[k][0] < first:
+            k += 1
+        start = k
+        while k < len(toks) and toks[k][0] <= last:
+            k += 1
+        out[(receiver, name)].append(tuple(t for _, t in toks[start:k]))
+    return out
 
 
 def funcs_changed(repo, a, b, pairs):
-    """path -> {(receiver type, name)} for each function with a changed line between a and b:
-    its body or signature edited, or the function added, removed or renamed. The path is the
-    file's path at a, or at b for a file that a does not have."""
+    """path -> {(receiver type, name)} for each function whose code differs between a and b: its
+    body or signature edited, or the function added, removed or renamed. A change to comments
+    or spacing alone is no change, and neither is moving a function within its file. The path
+    is the file's path at a, or at b for a file that a does not have."""
     res = {}
     for old, new in pairs:
-        before, after = changed_ranges(repo, a, old, b, new)
-        found = set()
-        for rev, path, ranges in ((a, old, before), (b, new, after)):
-            if path is None or not ranges:
-                continue
-            for name, receiver, first, last in gosrc.functions(blob(repo, rev, path)):
-                if any(lo <= last and first <= hi for lo, hi in ranges):
-                    found.add((receiver, name))
+        before = bodies(blob(repo, a, old)) if old else {}
+        after = bodies(blob(repo, b, new)) if new else {}
+        found = {f for f in set(before) | set(after) if sorted(before.get(f, [])) != sorted(after.get(f, []))}
         if found:
             res[old or new] = found
     return res
@@ -106,17 +115,69 @@ def files_naming(repo, rev, symbols):
     return {x[len(rev) + 1:] for x in out.split("\0") if x.startswith(rev + ":")}
 
 
+def uses(text, words):
+    """(rows, named) for one Go file. rows[line] is the code on that line as a tuple of tokens;
+    named[symbol] is the lines that name that symbol in code or inside a string. A function
+    declaration's signature is not a use of anything: its own name, and a result type that
+    happens to share the name, are not calls. Its body counts, on the same line or not."""
+    toks = gosrc.tokens(text)
+    declared = {i for first, _, stop, _ in gosrc.signatures(toks) for i in range(first, stop)}
+    rows, named = collections.defaultdict(list), collections.defaultdict(set)
+    for i, (line, t) in enumerate(toks):
+        if t[0] in "\"'`":
+            for k, piece in enumerate(t.split("\n")):
+                rows[line + k].append(piece.rstrip("\r"))
+                for s, word in words.items():
+                    if i not in declared and s in piece and word.search(piece):
+                        named[s].add(line + k)
+        else:
+            rows[line].append(t)
+            if t in words and i not in declared:
+                named[t].add(line)
+    return rows, named
+
+
+def owner(text):
+    """A function from a line number to the (receiver type, name) of the function that line of a
+    Go file is in, or None for a line outside every function."""
+    spans = gosrc.functions(text)
+    return lambda n: next(((receiver, name) for name, receiver, first, last in spans if first <= n <= last), None)
+
+
+def newest(after, before, in_after, in_before, blocks, extra):
+    """Which of several copies of one line of code are the new ones, given the lines that hold it
+    after and before. First by function: a function that holds more copies than it did holds the
+    new ones. Then, inside one function, by the blocks of lines git's diff replaces: as many
+    copies as a block held before are taken for the old ones, in order, and the rest are new.
+    Two copies inside one replaced block cannot be told apart any better than that."""
+    here, there = collections.defaultdict(list), collections.defaultdict(list)
+    for n in after:
+        here[in_after(n)].append(n)
+    for n in before:
+        there[in_before(n)].append(n)
+    found = []
+    for f, lines in here.items():
+        more = len(lines) - len(there.get(f, ()))
+        if more > 0:
+            picked = []
+            for (o1, o2), (n1, n2) in blocks:
+                had = sum(1 for n in there.get(f, ()) if o1 <= n <= o2)
+                picked += [n for n in lines if n1 <= n <= n2][had:]
+            found += ([n for n in lines if n not in picked] + picked)[-more:]
+    return sorted(found)[-extra:]
+
+
 def new_references(repo, base, tip, symbols):
     """The lines of code at tip that name one of the symbols and were not there at base.
 
-    Only files that differ between the two can hold one. Comments are taken out first, by Go's
-    rules, so a line is compared by its code alone: a call is new when tip has more copies of
-    that line of code, in that file, than base had. A second caller written exactly like the
-    first is one more copy; which copy is the new one is read from git's diff. A line only moved
-    within its file is as many copies as before. A function's own declaration is not a reference
-    to it. A name inside a string still counts."""
+    Only files that differ between the two can hold one. A line is compared as its tokens, so
+    comments and spacing play no part: a reference is new when tip has more copies of that line
+    of code, in that file, than base had. A second caller written exactly like the first is one
+    more copy. A line only moved within its file is as many copies as before. The name in a
+    function's own declaration is not a reference to it. A name inside a string still counts."""
     if not symbols:
         return []
+    words = {s: re.compile(r"(?<!\w)%s(?!\w)" % re.escape(s)) for s in symbols}
     holding = files_naming(repo, tip, symbols)
     refs = []
     for old, new in changed_files(repo, base, tip):
@@ -124,30 +185,26 @@ def new_references(repo, base, tip, symbols):
             continue
         after_text = blob(repo, tip, new)
         shown = after_text.split("\n")
-        after_code = gosrc.strip(after_text).split("\n")
-        before_code = gosrc.strip(blob(repo, base, old)).split("\n") if old else []
-        added = None
-        for s in symbols:
-            if s not in after_text:
-                continue
-            word = re.compile(r"(?<!\w)%s(?!\w)" % re.escape(s))
-            def names(c):          # the line names s, and is not a declaration of a function called s
-                return word.search(c) and (gosrc.declared(c) or ("",))[0] != s
-            before = collections.Counter(c.strip() for c in before_code if names(c))
-            after = collections.defaultdict(list)
-            for n, c in enumerate(after_code, 1):
-                if names(c):
-                    after[c.strip()].append(n)
+        rows, named = uses(after_text, words)
+        before_text = blob(repo, base, old) if old else ""
+        rows0, named0 = uses(before_text, words)
+        blocks = None
+        for s in sorted(named):
+            before, after = collections.defaultdict(list), collections.defaultdict(list)
+            for n in sorted(named0.get(s, ())):
+                before[tuple(rows0[n])].append(n)
+            for n in sorted(named[s]):
+                after[tuple(rows[n])].append(n)
             for code, lines in after.items():
-                extra = len(lines) - before[code]
+                extra = len(lines) - len(before.get(code, ()))
                 if extra <= 0:
                     continue
-                if before[code]:
-                    if added is None:
-                        ranges = changed_ranges(repo, base, old, tip, new)[1]
-                        added = {n for lo, hi in ranges for n in range(lo, min(hi, len(shown)) + 1)}
-                    lines = sorted(lines, key=lambda n: (n not in added, n))
-                refs += [{"symbol": s, "file": new, "line": n, "text": shown[n - 1].strip()[:150]} for n in sorted(lines[:extra])]
+                if code in before:
+                    if blocks is None:
+                        blocks = changed_blocks(repo, base, old, tip, new)
+                        in_after, in_before = owner(after_text), owner(before_text)
+                    lines = newest(lines, before[code], in_after, in_before, blocks, extra)
+                refs += [{"symbol": s, "file": new, "line": n, "text": shown[n - 1].strip()[:150]} for n in lines]
     return sorted(refs, key=lambda r: (r["symbol"], r["file"], r["line"]))
 
 

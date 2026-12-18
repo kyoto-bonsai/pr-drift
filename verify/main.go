@@ -1,5 +1,7 @@
-// What Go's own parser says about every Go file under a folder: each top-level function (name,
-// receiver type, first and last line) and the file with every comment replaced by spaces.
+// What Go's own parser and scanner say about every Go file under a folder: each top-level
+// function (name, receiver type, first and last line, the line its name is on, and which token
+// opens its body), the file with every comment replaced by spaces, and the file's tokens with the
+// line each begins on.
 // One JSON object per file on standard output; verify/compare.py reads them and compares
 // each with what prdrift/gosrc.py finds. Files Go cannot parse are passed on with their error.
 package main
@@ -9,6 +11,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"os"
 	"path/filepath"
@@ -16,14 +19,17 @@ import (
 )
 
 type function struct {
-	Name, Recv  string
-	First, Last int
+	Name, Recv                     string
+	First, Last, NameLine, BodyTok int
+	body                           int
 }
 
 type file struct {
 	Path     string
 	Funcs    []function
 	Stripped string
+	TokLines []int
+	TokTexts []string
 	Err      string
 }
 
@@ -68,15 +74,20 @@ func main() {
 			enc.Encode(out)
 			return nil
 		}
+		tf0 := fset.File(parsed.Pos())
 		for _, d := range parsed.Decls {
 			if fd, ok := d.(*ast.FuncDecl); ok {
-				r := ""
+				r, body := "", -1
+				if fd.Body != nil {
+					body = tf0.Offset(fd.Body.Lbrace)
+				}
 				if fd.Recv != nil && len(fd.Recv.List) > 0 {
 					r = receiver(fd.Recv.List[0].Type)
 				}
 				// PositionFor(…, false): the line in the file, whatever a //line comment says.
 				out.Funcs = append(out.Funcs, function{fd.Name.Name, r,
-					fset.PositionFor(fd.Pos(), false).Line, fset.PositionFor(fd.End()-1, false).Line})
+					fset.PositionFor(fd.Pos(), false).Line, fset.PositionFor(fd.End()-1, false).Line,
+					fset.PositionFor(fd.Name.Pos(), false).Line, -1, body})
 			}
 		}
 		var b []rune
@@ -96,6 +107,33 @@ func main() {
 			}
 		}
 		out.Stripped = string(append(b, []rune(string(src[last:]))...))
+		// The tokens, as Go's scanner gives them. A semicolon the scanner adds at a line's end is
+		// not in the file, so it is left out.
+		set := token.NewFileSet()
+		var s scanner.Scanner
+		tf2 := set.AddFile(p, set.Base(), len(src))
+		s.Init(tf2, src, nil, 0)
+		at := map[int]int{}
+		for {
+			pos, tok, lit := s.Scan()
+			if tok == token.EOF {
+				break
+			}
+			if tok == token.SEMICOLON && lit == "\n" {
+				continue
+			}
+			if lit == "" {
+				lit = tok.String()
+			}
+			at[tf2.Offset(pos)] = len(out.TokLines)
+			out.TokLines = append(out.TokLines, set.PositionFor(pos, false).Line)
+			out.TokTexts = append(out.TokTexts, lit)
+		}
+		for i := range out.Funcs {
+			if n, ok := at[out.Funcs[i].body]; ok && out.Funcs[i].body >= 0 {
+				out.Funcs[i].BodyTok = n
+			}
+		}
 		enc.Encode(out)
 		return nil
 	})
