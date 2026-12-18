@@ -2,12 +2,20 @@
 
 Set GITHUB_TOKEN for a higher rate limit (5,000 requests an hour instead of 60).
 The token is sent only to api.github.com, never on a redirect to another host,
-and never printed.
+and never printed. Spaces and line breaks around it are removed; a token shorter
+than 8 characters, or with any character other than letters, digits, _ . and -,
+is refused before any request, with a message that does not show it.
 """
-import json, os, urllib.parse, urllib.request
+import json, os, re, urllib.parse, urllib.request
 
 API = "https://api.github.com"
 API_HOST = "api.github.com"
+TOKEN_SHAPE = re.compile(r"[A-Za-z0-9_.-]+")
+TOKEN_MIN = 8  # no GitHub token is shorter
+
+
+class BadToken(ValueError):
+    """GITHUB_TOKEN cannot be a token. The message never holds the value."""
 
 
 class KeepTokenOnGitHub(urllib.request.HTTPRedirectHandler):
@@ -27,7 +35,13 @@ class KeepTokenOnGitHub(urllib.request.HTTPRedirectHandler):
 
 class GitHub:
     def __init__(self, token=None, opener=None):
-        self.token = token if token is not None else os.environ.get("GITHUB_TOKEN", "")
+        token = (token if token is not None else os.environ.get("GITHUB_TOKEN", "")).strip()
+        if token and not TOKEN_SHAPE.fullmatch(token):
+            raise BadToken("GITHUB_TOKEN holds a character no GitHub token has (a space or a line break inside it, say); "
+                           "set it to the token alone")
+        if token and len(token) < TOKEN_MIN:
+            raise BadToken("GITHUB_TOKEN is too short to be a GitHub token; set it to the token alone")
+        self.token = token
         self.opener = opener or urllib.request.build_opener(KeepTokenOnGitHub).open
         self.calls = 0
         self.incomplete = []  # lists that may hold more than was read
@@ -46,8 +60,10 @@ class GitHub:
     def pages(self, path, params=None, key=None, limit=1000, cap=None):
         """Every item of a paged list (or of response[key], for search results and wrapped lists),
         up to `limit`. `cap` is the most the endpoint itself will ever return. A list that may
-        hold more than was read is noted in self.incomplete, so the caller can say so."""
-        out, page, more = [], 1, False
+        hold more than was read is noted in self.incomplete, so the caller can say so: when
+        GitHub says its results are incomplete, when its total_count is more than came back,
+        or when the read stopped at `limit` or `cap`."""
+        out, page, more, total = [], 1, False, None
         while True:
             p = dict(params or {}, per_page=100, page=page)
             data = self.get(path, p)
@@ -55,6 +71,8 @@ class GitHub:
             out += items
             if key and data.get("incomplete_results"):
                 more = True
+            if key and isinstance(data.get("total_count"), int):
+                total = data["total_count"]
             if len(items) < 100:
                 break
             if len(out) >= limit:
@@ -63,6 +81,8 @@ class GitHub:
             page += 1
         if cap and len(out) >= cap:
             more = True
+        if total is not None and len(out) < min(total, limit):
+            more = True   # GitHub's own count says there are more than came back
         if more:
             self.incomplete.append("%s (read %d)" % (path, min(len(out), limit)))
         return out[:limit]

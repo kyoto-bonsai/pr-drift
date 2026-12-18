@@ -6,9 +6,12 @@ a Co-authored-by line names you. A merge commit keeps your own commits, so it
 reads those. It then checks that the commit is in the base branch.
 
 A Co-authored-by line names you if its name is your login or your profile name,
-or if its address is your GitHub no-reply address (ID+LOGIN@ or LOGIN@
-users.noreply.github.com). An address at any other domain is never matched by
-its local part: me@example.org is not GitHub's user "me".
+or if its address is your GitHub no-reply address:
+- ID+ANYTHING@users.noreply.github.com, when ID is your account's number. The
+  number decides, so an address made before you renamed your account still counts;
+- LOGIN@users.noreply.github.com, the older form, when LOGIN is your login.
+Any other address never counts: me@example.org is not GitHub's user "me", and
+99+me@users.noreply.github.com is not "me" unless 99 is "me"'s number.
 """
 import re
 
@@ -35,8 +38,10 @@ def credited_in(commit, user, names, uid):
             return "co-author"
         e = email.strip().lower()
         if e.endswith(NOREPLY):
-            local = e[:-len(NOREPLY)]
-            if local.split("+", 1)[-1] == user.lower() or (uid and local.startswith("%d+" % uid)):
+            number, plus, _ = e[:-len(NOREPLY)].partition("+")
+            if plus and uid and number == str(uid):
+                return "co-author"
+            if not plus and number == user.lower():
                 return "co-author"
     return None
 

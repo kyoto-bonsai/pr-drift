@@ -106,6 +106,36 @@ class Checks(unittest.TestCase):
         r = checks.scan(self.gh([self.run_("build"), self.run_("lint")], [bad]), "o/r", 5)
         self.assertEqual(([x["state"] for x in r["required"]], checks.verdict(r)), (["failure", "success"], "red"))
 
+    def test_a_requirement_that_names_an_app_reads_only_that_app(self):
+        rule = {"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": "build", "integration_id": 17}]}}
+        runs = [dict(self.run_("build", conclusion="failure"), app={"id": 17}),
+                dict(self.run_("build", t="2026-01-02T00:00:00Z"), app={"id": 99})]
+        r = checks.scan(self.gh(runs, required=(), rules=[rule]), "o/r", 5)
+        self.assertEqual((r["required"], checks.verdict(r)),
+                         ([{"name": "build", "state": "failure", "passes": False, "app": 17}], "red"))
+        runs[0]["conclusion"] = "success"
+        self.assertEqual(checks.verdict(checks.scan(self.gh(runs, required=(), rules=[rule]), "o/r", 5)), "green")
+
+    def test_a_requirement_with_no_app_reads_every_app(self):
+        runs = [dict(self.run_("build", conclusion="failure"), app={"id": 17}),
+                dict(self.run_("build", t="2026-01-02T00:00:00Z"), app={"id": 99}), self.run_("lint")]
+        self.assertEqual(checks.verdict(checks.scan(self.gh(runs), "o/r", 5)), "red")
+
+    def test_an_app_requirement_met_only_by_a_status_is_unknown(self):
+        rule = {"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": "build", "integration_id": 17}]}}
+        r = checks.scan(self.gh([], [{"context": "build", "state": "success"}], required=(), rules=[rule]), "o/r", 5)
+        self.assertEqual(checks.verdict(r), "unknown")
+        self.assertIn("unconfirmed", r["required"][0])
+
+    def test_branch_protection_app_ids_and_the_older_contexts_list(self):
+        gh = self.gh([])
+        gh.routes["/repos/o/r/branches/main"] = {"protected": True, "protection": {"required_status_checks": {
+            "checks": [{"context": "build", "app_id": 17}, {"context": "lint", "app_id": None}],
+            "contexts": ["build", "lint", "docs"]}}}
+        self.assertEqual(checks.required(gh, "o/r", "main"), ([("build", 17), ("docs", None), ("lint", None)], True))
+
     def test_a_ruleset_requirement_is_read_too(self):
         rule = {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "docs"}]}}
         r = checks.scan(self.gh([self.run_("build"), self.run_("lint")], rules=[rule]), "o/r", 5)
@@ -142,6 +172,13 @@ class Credit(unittest.TestCase):
         c = {"commit": {"message": "Co-authored-by: Other <me@users.noreply.github.com>"}}
         self.assertEqual(credit.credited_in(c, "me", {"me", "pat example"}, 42), "co-author")
 
+    def test_a_noreply_address_counts_only_with_your_number_or_your_login(self):
+        def who(local):
+            c = {"commit": {"message": "Co-authored-by: Other <%s@users.noreply.github.com>" % local}}
+            return credit.credited_in(c, "me", {"me"}, 42)
+        self.assertEqual([who(x) for x in ("42+me", "42+old-login", "me")], ["co-author"] * 3)
+        self.assertEqual([who(x) for x in ("99+me", "other+me", "me+42", "other")], [None] * 4)
+
     def test_landed_without_your_name(self):
         rows = credit.scan(self.gh(self.commit("maint", "fix, thanks to a report")), "me", "o/r")
         self.assertEqual((rows[0]["credit"], rows[0]["on_base"]), ("none", True))
@@ -152,7 +189,7 @@ class Credit(unittest.TestCase):
 
 
 class Client(unittest.TestCase):
-    def request(self, token="t0"):
+    def request(self, token="t0-dummy"):
         seen = []
         def opener(req, timeout):
             seen.append(req)
@@ -170,6 +207,22 @@ class Client(unittest.TestCase):
         ours = KeepTokenOnGitHub()
         self.assertFalse(ours.redirect_request(req, None, 302, "", {}, "https://example.invalid/").has_header("Authorization"))
         self.assertTrue(ours.redirect_request(req, None, 301, "", {}, "https://api.github.com/repositories/1").has_header("Authorization"))
+
+    def test_a_token_with_a_character_no_token_has_is_refused_unshown(self):
+        from prdrift.github import BadToken
+        with self.assertRaises(BadToken) as c:
+            GitHub("dummy value-1234")
+        self.assertNotIn("dummy", str(c.exception))
+        with self.assertRaises(BadToken) as c:
+            GitHub("ab12")
+        self.assertIn("too short", str(c.exception))
+        self.assertEqual(GitHub("  dummy-value\n").token, "dummy-value")
+
+    def test_a_short_page_against_a_larger_total_is_noted(self):
+        gh = GitHub("")
+        gh.get = lambda path, p: {"total_count": 2, "incomplete_results": False, "items": []}
+        self.assertEqual(gh.pages("/search/issues", key="items"), [])
+        self.assertEqual(gh.incomplete, ["/search/issues (read 0)"])
 
     def test_a_list_cut_short_is_noted(self):
         gh = GitHub("")

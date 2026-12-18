@@ -5,7 +5,7 @@ which this tool reads and never ships:
 
   {"literals": ["internal-hostname", "Client Name"], "regexes": ["TICKET-[0-9]+"]}
 """
-import json, re
+import ipaddress, json, re
 
 # A name that holds one of these words, alone or inside a longer name such as
 # client_secret, GITHUB_TOKEN or db.password. A bare "key" is not one of them:
@@ -23,15 +23,30 @@ GENERIC = [
     ("json_web_token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     ("secret_assignment", re.compile(r"(?i)" + SECRET_NAME + r"[\"']?\s*(?::=|=>|[:=])\s*" + SECRET_VALUE)),
     ("home_path", re.compile(r"(?:/Users|/home)/[A-Za-z0-9._-]+/")),
-    ("windows_home_path", re.compile(r"\b[A-Za-z]:\\Users\\[^\\\s]+\\")),
+    # Any letter case, as Windows reads it. The user folder may hold spaces
+    # ("C:\Users\First Last\"), never a tab or a line break.
+    ("windows_home_path", re.compile(r"(?i)\b[A-Z]:\\Users\\[^\\\t\r\n]+\\")),
     # 10/8, 172.16/12, 192.168/16, and 100.64/10 (shared address space, which some private networks use).
     ("private_ipv4", re.compile(r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])"
                                 r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}\b")),
-    # fc00::/7, the unique local range (fd.. in practice).
-    ("private_ipv6", re.compile(r"(?i)(?<![0-9a-f:])f[cd][0-9a-f]{2}(?::[0-9a-f]{0,4}){2,7}(?![0-9a-f:])")),
+    # fc00::/7, the unique local range: any run of hex digits and colons that starts fc or fd
+    # and that Python reads as an IPv6 address in that range (checked in scan_text).
+    ("private_ipv6", re.compile(r"(?i)(?<![0-9a-f:])f[cd][0-9a-f]{2}:[0-9a-f:]*")),
     ("email_address", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
 ]
-ALLOWED_EMAIL = re.compile(r"(?i)@(?:users\.noreply\.github\.com|example\.(?:com|org|net|invalid))$|^noreply@")
+# Let through: GitHub's no-reply addresses, noreply@ and no-reply@ at any domain,
+# and the example domains of RFC 2606.
+ALLOWED_EMAIL = re.compile(r"(?i)@(?:users\.noreply\.github\.com|example\.(?:com|org|net|invalid))$|^no-?reply@")
+
+
+def unique_local_ipv6(text):
+    """True when text, or text without a trailing colon, is an IPv6 address in fc00::/7."""
+    for t in (text, text.rstrip(":")):
+        try:
+            return ipaddress.IPv6Address(t) in ipaddress.IPv6Network("fc00::/7")
+        except ValueError:
+            continue
+    return False
 
 
 def load_config(path):
@@ -76,6 +91,8 @@ def scan_text(text, extra=(), name="<text>"):
         for kind, pat in list(GENERIC) + list(extra):
             for m in pat.finditer(line):
                 if kind == "email_address" and ALLOWED_EMAIL.search(m.group(0)):
+                    continue
+                if kind == "private_ipv6" and not unique_local_ipv6(m.group(0)):
                     continue
                 hits.append({"file": name, "line": n, "kind": kind, "match": mask(m.group(0))})
     return hits

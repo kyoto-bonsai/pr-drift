@@ -11,15 +11,38 @@ owed, checks and credit read GitHub's API; set GITHUB_TOKEN for a higher rate li
 Exit status: 0 nothing to look at, 1 something to look at (including a list GitHub
 cut short), 2 the tool could not run, with one sentence on standard error.
 """
-import argparse, json, os, subprocess, sys, urllib.error
+import argparse, json, os, re, subprocess, sys, urllib.error
 from . import checks, credit, drift, leaks, owed
-from .github import GitHub
+from .github import TOKEN_MIN, GitHub
 
 CACHE = os.path.join(os.path.expanduser("~"), ".cache", "pr-drift")
 
 
 class UsageError(Exception):
     pass
+
+
+def redact(msg):
+    """Take the token out of any message, whatever printed it: the value in GITHUB_TOKEN,
+    with and without spaces around it, and anything after the word Bearer. A value
+    shorter than GitHub.TOKEN_MIN is refused before use, so it is left in place."""
+    raw = os.environ.get("GITHUB_TOKEN", "")
+    for v in sorted({raw, raw.strip()}, key=len, reverse=True):
+        if len(v.strip()) >= TOKEN_MIN:
+            msg = msg.replace(v, "[hidden]")
+    return re.sub(r"(?i)\bbearer\s+\S+", "Bearer [hidden]", msg)
+
+
+def say(msg):
+    """One line on standard error, with the token taken out."""
+    sys.stderr.write("pr-drift: %s\n" % redact(msg))
+
+
+def count(text):
+    n = int(text)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more, not %d" % n)
+    return n
 
 
 def cmd_drift(a):
@@ -37,7 +60,7 @@ def cmd_drift(a):
             rows.append(("#%d" % n, drift.scan(repo, "refs/pr/%d" % n, "refs/remotes/origin/%s" % a.base, a.max_symbols)))
     for k, r in rows:
         if drift.flag(r) == "error":
-            sys.stderr.write("pr-drift: %s: %s\n" % (k, r["error"]))
+            say("%s: %s" % (k, r["error"]))
     if a.json:
         json.dump([{"pr": k, "flag": drift.flag(r), **r} for k, r in rows], sys.stdout, indent=2)
         sys.stdout.write("\n")
@@ -100,7 +123,9 @@ def cmd_checks(a, gh):
         for r in out:
             print("#%-6d %-7s head %s on %s; %d required" % (r["pr"], r["verdict"], r["head"], r["base"], len(r["required"])))
             for x in r["required"]:
-                if not x["passes"]:
+                if "unconfirmed" in x:
+                    print("           required  %-9s %s (app %d): %s" % ("unsure", x["name"], x["app"], x["unconfirmed"]))
+                elif not x["passes"]:
                     print("           required  %-9s %s" % (x["state"], x["name"]))
             if not r["required_known"]:
                 print("           the base branch lists no required checks this reader can see")
@@ -132,7 +157,7 @@ def main(argv=None):
     d.add_argument("--base", help="the base branch (default: the repository's default branch; main with --local)")
     d.add_argument("--since", help="with --repo: fetch history from this date on (YYYY-MM-DD), not all of it")
     d.add_argument("--cache", default=CACHE, help="where --repo keeps its copy of the history (default: %(default)s)")
-    d.add_argument("--max-symbols", type=int, default=30, help="how many changed functions to search for (default: %(default)s)")
+    d.add_argument("--max-symbols", type=count, default=30, help="how many changed functions to search for (default: %(default)s)")
     d.add_argument("--json", action="store_true", help="print the full result as JSON")
     l = sub.add_parser("leaks", help="does this text hold something that should not be sent?")
     l.add_argument("--config"); l.add_argument("--json", action="store_true"); l.add_argument("files", nargs="+")
@@ -156,23 +181,23 @@ def main(argv=None):
             gh = GitHub()
             rc = {"owed": cmd_owed, "checks": cmd_checks, "credit": cmd_credit}[a.cmd](a, gh)
             for what in gh.incomplete:
-                sys.stderr.write("pr-drift: GitHub had more than was read, so this may be incomplete: %s\n" % what)
+                say("this may be incomplete: GitHub may hold more than was read of %s" % what)
             return max(rc, 1) if gh.incomplete else rc
     except UsageError as e:
-        sys.stderr.write("pr-drift: %s\n" % e)
+        say(str(e))
         return 2
     except urllib.error.HTTPError as e:
-        sys.stderr.write("pr-drift: GitHub answered %d for %s%s\n" % (e.code, e.url.split("?")[0],
-                         "; set GITHUB_TOKEN or wait for the hourly limit" if e.code in (403, 429) else ""))
+        say("GitHub answered %d for %s%s" % (e.code, e.url.split("?")[0],
+            "; set GITHUB_TOKEN or wait for the hourly limit" if e.code in (403, 429) else ""))
         return 2
     except (RuntimeError, OSError, urllib.error.URLError, subprocess.TimeoutExpired, ValueError) as e:
-        sys.stderr.write("pr-drift: %s\n" % (str(e).strip().splitlines() or [type(e).__name__])[-1][:300])
+        say((str(e).strip().splitlines() or [type(e).__name__])[-1][:300])
         return 2
     except Exception as e:  # anything else is a fault in this tool, still status 2, never 1
-        sys.stderr.write("pr-drift: unexpected %s (%s); this is a fault in pr-drift, please report it\n"
-                         % (type(e).__name__, str(e)[:200]))
+        say("unexpected %s (%s); this is a fault in pr-drift, please report it" % (type(e).__name__, str(e)[:200]))
         return 2
-    ap.print_help()
+    ap.print_usage(sys.stderr)
+    say("name a command: drift, leaks, owed, checks or credit")
     return 2
 
 

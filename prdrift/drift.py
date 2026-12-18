@@ -1,9 +1,9 @@
 """Find pull requests that still merge cleanly but may have changed in meaning.
 
-Git reports a conflict when two changes touch the same lines, or change the
-same file in ways it cannot combine (two different renames, say). It says
-nothing when the base branch has added a new caller of a function your pull
-request rewrites. This module looks for that, with git alone and no model.
+Git reports a conflict only when it cannot combine the two sides' changes. It
+says nothing when the base branch has added a new caller of a function your
+pull request rewrites, in a file the pull request does not touch: there is
+nothing for it to combine. This module looks for that, with git alone and no model.
 
 Go source only, for now: function names are read from diff hunk headers.
 A flag is a place to read, not a verdict.

@@ -1,10 +1,16 @@
 """Required checks: which checks the base branch requires, and where your pull request stands on each.
 
 The required checks come from the two places GitHub keeps them: classic branch
-protection (the branch endpoint) and rulesets (the branch rules endpoint).
-Each name is matched to the check runs and commit statuses of that name on the
-pull request's head commit. A name reported both ways must pass both ways, as
-GitHub requires.
+protection (the branch endpoint) and rulesets (the branch rules endpoint). A
+requirement is a name, and sometimes the GitHub App it must come from.
+
+Each requirement is matched to the check runs and commit statuses of that name
+on the pull request's head commit, and every result it is matched to must pass:
+- a requirement that names an app reads only that app's newest check run;
+- one that names no app reads the newest check run of each app that sent one;
+- a commit status of the name is read too, as GitHub requires a name reported
+  both ways to pass both ways. A status does not say which app sent it, so when
+  a requirement names an app and passes only on a status, it is not confirmed.
 
 green means every required check this reader can see has passed. A project can
 also stop a merge in ways these two endpoints do not show, so green is not a
@@ -15,11 +21,18 @@ import urllib.error
 PASS = {"success", "neutral", "skipped"}
 
 
+def app_of(value):
+    """The app a requirement must come from, or None for any source (GitHub writes null or -1)."""
+    return value if isinstance(value, int) and value > 0 else None
+
+
 def required(gh, repo, branch):
-    """(sorted required names, protected?) from branch protection and rulesets together."""
+    """(sorted [(name, app id or None)], protected?) from branch protection and rulesets together."""
     b = gh.get("/repos/%s/branches/%s" % (repo, branch))
     rsc = (b.get("protection") or {}).get("required_status_checks") or {}
-    names = [c["context"] for c in rsc.get("checks", [])] + list(rsc.get("contexts", []))
+    reqs = {(c["context"], app_of(c.get("app_id"))) for c in rsc.get("checks", [])}
+    # "contexts" is the older list of the same names; it adds a name only when "checks" lacks it.
+    reqs |= {(n, None) for n in rsc.get("contexts", []) if n not in {name for name, _ in reqs}}
     try:
         rules = gh.pages("/repos/%s/rules/branches/%s" % (repo, branch))
     except urllib.error.HTTPError as e:
@@ -28,12 +41,13 @@ def required(gh, repo, branch):
         rules = []
     for rule in rules:
         if rule.get("type") == "required_status_checks":
-            names += [c["context"] for c in (rule.get("parameters") or {}).get("required_status_checks", [])]
-    return sorted(set(names)), bool(b.get("protected")) or bool(rules)
+            for c in (rule.get("parameters") or {}).get("required_status_checks", []):
+                reqs.add((c["context"], app_of(c.get("integration_id"))))
+    return sorted(reqs, key=lambda r: (r[0], r[1] or 0)), bool(b.get("protected")) or bool(rules)
 
 
 def worst(states):
-    """One state for a name reported more than once: a failure beats pending, pending beats a pass."""
+    """One state for several results: a failure beats pending, pending beats a pass."""
     bad = [s for s in states if s not in PASS and s != "pending"]
     if bad:
         return bad[0]
@@ -43,45 +57,63 @@ def worst(states):
 
 
 def head_results(gh, repo, sha):
-    """name -> (state, url) on one commit: the newest check run of each name and the
-    commit status of each name, combined so that both must pass."""
-    newest = {}
-    runs = gh.pages("/repos/%s/commits/%s/check-runs" % (repo, sha), key="check_runs")
-    for r in sorted(runs, key=lambda r: r.get("started_at") or ""):
+    """({name: {app id: (state, url)}} for the newest check run of each name from each app,
+    {name: (state, url)} for the commit status of each name)."""
+    runs = {}
+    for r in sorted(gh.pages("/repos/%s/commits/%s/check-runs" % (repo, sha), key="check_runs"),
+                    key=lambda r: r.get("started_at") or ""):
         state = r["conclusion"] if r["status"] == "completed" else "pending"
-        newest[r["name"]] = (state or "pending", r.get("html_url", ""))
-    found = {name: [v] for name, v in newest.items()}
+        runs.setdefault(r["name"], {})[(r.get("app") or {}).get("id")] = (state or "pending", r.get("html_url", ""))
+    statuses = {}
     # The combined status holds the latest status of each name; it is paged like any list.
     for s in gh.pages("/repos/%s/commits/%s/status" % (repo, sha), key="statuses"):
         state = {"success": "success", "pending": "pending"}.get(s["state"], "failure")
-        found.setdefault(s["context"], []).append((state, s.get("target_url") or ""))
-    out = {}
-    for name, vs in found.items():
-        state = worst([st for st, _ in vs])
-        out[name] = (state, next(u for st, u in vs if st == state))
-    return out
+        statuses[s["context"]] = (state, s.get("target_url") or "")
+    return runs, statuses
+
+
+def judge(name, app, runs, statuses):
+    """(state, confirmed) for one requirement. state is 'missing' when nothing it reads reported."""
+    by_app = runs.get(name, {})
+    results = list(by_app.values()) if app is None else ([by_app[app]] if app in by_app else [])
+    if name in statuses:
+        results.append(statuses[name])
+    if not results:
+        return "missing", True
+    state = worst([st for st, _ in results])
+    confirmed = app is None or app in by_app
+    return state, confirmed
 
 
 def scan(gh, repo, number):
     pr = gh.get("/repos/%s/pulls/%d" % (repo, number))
     sha, base = pr["head"]["sha"], pr["base"]["ref"]
-    names, protected = required(gh, repo, base)
-    res = head_results(gh, repo, sha)
+    reqs, protected = required(gh, repo, base)
+    runs, statuses = head_results(gh, repo, sha)
     req = []
-    for n in names:
-        state = res.get(n, ("missing", ""))[0]
-        req.append({"name": n, "state": state, "passes": state in PASS})
-    other_failing = sorted(n for n, (s, _) in res.items() if n not in names and s not in PASS and s != "pending")
+    for name, app in reqs:
+        state, confirmed = judge(name, app, runs, statuses)
+        row = {"name": name, "state": state, "passes": state in PASS and confirmed}
+        if app is not None:
+            row["app"] = app
+        if state in PASS and not confirmed:
+            row["unconfirmed"] = "passed only as a commit status, which does not say which app sent it"
+        req.append(row)
+    names = {name for name, _ in reqs}
+    every = {name: [st for st, _ in by_app.values()] for name, by_app in runs.items()}
+    for name, (st, _) in statuses.items():
+        every.setdefault(name, []).append(st)
     return {"pr": number, "head": sha[:10], "base": base, "base_protected": protected,
-            "required": req, "required_known": bool(names),
-            "failing_not_required": other_failing,
-            "pending": sorted(n for n, (s, _) in res.items() if s == "pending")}
+            "required": req, "required_known": bool(reqs),
+            "failing_not_required": sorted(n for n, sts in every.items()
+                                           if n not in names and worst(sts) not in PASS and worst(sts) != "pending"),
+            "pending": sorted(n for n, sts in every.items() if "pending" in sts)}
 
 
 def verdict(r):
-    """green: every required check this reader can see passed. red: one failed.
-    waiting: one has not finished or not reported. unknown: the branch lists no
-    required checks that this reader can see."""
+    """red: a required check failed. waiting: one has not finished or not reported.
+    unknown: the branch lists no required check this reader can see, or one that names
+    an app passed only on a commit status. green: every required check it can see passed."""
     if not r["required_known"]:
         return "unknown"
     states = [x["state"] for x in r["required"]]
@@ -89,4 +121,6 @@ def verdict(r):
         return "red"
     if any(s in ("pending", "missing") for s in states):
         return "waiting"
+    if any("unconfirmed" in x for x in r["required"]):
+        return "unknown"
     return "green"

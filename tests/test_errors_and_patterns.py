@@ -63,7 +63,37 @@ class SecretPattern(unittest.TestCase):
     def test_what_the_readme_says_is_not_caught(self):
         self.assertEqual(self.kinds('key="abcdefgh"'), [])
         self.assertEqual(self.kinds('password="two words"'), [])
+        self.assertEqual(self.kinds('"api key": "abcdefgh"'), [])
+        for placeholder in ('"$1234567"', '"<your key>"', '"{{ token }}"', '"%1234567"'):
+            self.assertEqual(self.kinds("password=" + placeholder), [], placeholder)
+
+    def test_an_unquoted_value_is_read_up_to_its_first_other_character(self):
         self.assertEqual(self.kinds("token=abcdefgh.ijklmnop"), [])
+        self.assertEqual(self.kinds("token=abcdefghijklmnop.more"), ["secret_assignment"])
+
+    def test_each_built_in_pattern_the_readme_lists(self):
+        cases = {
+            "-----BEGIN OPENSSH PRIVATE KEY-----": "private_key",
+            "ghp_" + "a1" * 15: "github_token",
+            "github_pat_" + "a1_" * 14: "github_token",
+            "AKIA" + "ABCD1234EFGH5678": "aws_access_key",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl": "json_web_token",
+            'api-key => "abcdefgh"': "secret_assignment",
+            'accesskey: "abcdefgh"': "secret_assignment",
+            "see /Users/ann/notes": "home_path",
+            "see /home/ann.b/notes": "home_path",
+            "C:\\Users\\First Last\\notes": "windows_home_path",
+            "d:\\users\\ann\\notes": "windows_home_path",
+            "at 172.20.1.2": "private_ipv4",
+            "at 192.168.0.9": "private_ipv4",
+            "at fd00:0:1:2:3:4:5::": "private_ipv6",
+            "write to ann@corp.invalid": "email_address",
+        }
+        for text, kind in cases.items():
+            self.assertEqual(self.kinds(text), [kind], text)
+        for text in ("no-reply@corp.invalid", "noreply@corp.invalid", "42+me@users.noreply.github.com",
+                     "ann@example.net", "fe80::1", "at 10:42 fd00:12 later"):
+            self.assertEqual(self.kinds(text), [], text)
 
     def test_web_tokens_and_more_private_addresses(self):
         jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl"
@@ -124,6 +154,28 @@ class WordListAndRepositoryErrors(unittest.TestCase):
             rc, _, err = run(["leaks", self.target])
         self.assertEqual(rc, 2)
         self.assertIn("unexpected TypeError", err)
+
+    def test_the_token_never_reaches_standard_error(self):
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "dummy-value\n"}), \
+             mock.patch("http.client.HTTPSConnection.connect", side_effect=RuntimeError("offline Bearer dummy-value")):
+            rc, _, err = run(["checks", "--repo", "o/r", "--pr", "5"])
+        self.assertEqual(rc, 2)
+        self.assertNotIn("dummy", err)
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "dummy value"}):
+            rc, _, err = run(["checks", "--repo", "o/r", "--pr", "5"])
+        self.assertEqual(rc, 2)
+        self.assertIn("GITHUB_TOKEN holds a character no GitHub token has", err)
+        self.assertNotIn("dummy", err)
+
+    def test_a_negative_cap_and_a_missing_command_are_usage_errors(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as c:
+            cli.main(["drift", "--local", ".", "--head", "main", "--max-symbols", "-1"])
+        self.assertEqual((c.exception.code, out.getvalue()), (2, ""))
+        self.assertIn("must be 0 or more", err.getvalue())
+        rc, out, err = run([])
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("name a command", err)
 
     def test_a_pattern_that_does_not_compile_is_named(self):
         p = self.config('{"regexes": ["abc("]}')
