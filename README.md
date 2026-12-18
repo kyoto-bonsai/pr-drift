@@ -14,7 +14,7 @@ Five small readers for someone who keeps pull requests open on other people's pr
 
 Git warns you only when it cannot combine the changes on the two sides. It stays silent when the base branch has added a new caller of a function your pull request rewrites, in a file your pull request does not touch: there is nothing for it to combine. The pull request still merges, the checks may still pass, and the behaviour is wrong.
 
-`drift` looks for exactly that, using git alone. No model is involved. It reads Go source only: a pull request that changes no Go file outside tests is flagged `unread`, never `quiet`.
+`drift` looks for exactly that, using git alone. No model is involved. It reads Go source only, and it searches for functions: the ones your pull request edits, adds, removes or renames. A pull request in which it finds nothing it can search is flagged `unread`, never `quiet`.
 
 ```
 python3 -m prdrift drift --repo OWNER/NAME --pr 123 [--pr 456]
@@ -34,7 +34,7 @@ For each pull request it prints one of four flags:
 | `READ` | The base branch changed a function your pull request changes, in the same file, or added a reference to one outside test files |
 | `look` | The base branch changed a Go file your pull request changes (test files aside), or added a reference in a test file |
 | `quiet` | Neither |
-| `unread` | The pull request changes files, but no Go file outside tests, so `drift` cannot tell |
+| `unread` | `drift` had nothing it could search, so it cannot tell: the pull request changes no Go file outside tests, or no function in them, or only functions whose names it does not search (see Limits). The line says which |
 
 Sample output:
 
@@ -43,7 +43,7 @@ Sample output:
            the base now calls     PathToURL  at store/restore.go:4  | return PathToURL(p)
 ```
 
-A flag is a place to read, not a verdict.
+When some of the changed functions have names it does not search, a line under the flag names them. A flag is a place to read, not a verdict.
 
 ## 2. Does this text hold something that should not be sent?
 
@@ -132,7 +132,13 @@ python3 -m prdrift --help
 Run the commands above from that folder.
 
 ```
-python3 -m unittest discover -s tests      # 66 tests, no network
+python3 -m unittest discover -s tests      # 81 tests, no network
+```
+
+The tool needs no Go. If you have Go, this compares what `drift` reads in a Go project's files (its functions and its comments) with what Go's own parser reads, and exits 1 on any difference:
+
+```
+(cd verify && go run . /path/to/a/go/project) | python3 verify/compare.py
 ```
 
 `owed`, `checks` and `credit` read GitHub's REST API. Without a token GitHub allows 60 requests an hour, which `owed` can use up on a busy repository. Set `GITHUB_TOKEN` to a token that can read public repositories. It is sent only to `api.github.com`, never on a redirect to another host. Spaces and line breaks around it are removed; a value that cannot be a GitHub token (shorter than 8 characters, or holding anything but letters, digits, `_`, `.` and `-`) is refused before any request is made. Everything this tool writes to standard error, and its usage and help text, has an accepted token's value taken out first.
@@ -147,11 +153,13 @@ Every command takes `--json`. Every command exits with one of three statuses, so
 
 ## Limits
 
-- `drift` reads Go source only. Function names come from the hunk headers git prints for Go files outside test files, and from the functions the pull request adds. Test files count only as places where a new reference can appear. On a project in another language every pull request is `unread`.
-- Names shorter than four letters, very common names such as `Get` or `Run`, and names that begin with `Test`, `Benchmark`, `Example` or `Fuzz` are not searched: every hit would be noise.
+- `drift` reads Go source only, and only functions: those a file declares with `func` at its top level, methods included. A function is changed when a line between its `func` line and its last line is changed, or when the pull request adds, removes or renames it; a removed or renamed function is searched under its old name. A change to a type, a constant, a variable, an import or a comment outside a function is not read, and a function kept in a variable (`var f = func() {}`) is not found. Test files count only as places where a new reference can appear. On a project in another language every pull request is `unread`.
+- Comments, strings and braces are read by Go's rules, not guessed from how a line begins. This was compared with Go's own parser on 18 December 2026, on cli/cli at commit e76c5f02e3 (1,137 files, 7,383 functions) and on the Go 1.26.5 standard library (the 7,665 files its parser accepts, 88,299 functions): the functions found, each with its first and last line, and the comments removed were the same, with no difference. `verify/` repeats the comparison on any Go project (see Install).
+- Names shorter than four letters, very common names such as `Get` or `Run`, and names that begin with `Test`, `Benchmark`, `Example` or `Fuzz` are not searched: every hit would be noise. The output names the changed functions it skipped for this reason, and when it could search none the flag is `unread`.
 - Of the names left, it searches at most 30 per pull request unless you raise `--max-symbols`, and it says how many it left out.
-- A reference is matched by name. A different function with the same name in another package will be flagged too.
-- A reference is new when the base branch has more copies of that line, in that file, than it had where your branch began; a second caller written exactly like the first counts. Comment lines and the function's own definition are left out, and a line only moved within its file is not new.
+- A reference is matched by name, as a whole word, in code: a different function with the same name in another package is flagged too, and so is the name inside a string. Words in a comment are not a reference, and neither is a declaration of a function with that name.
+- A reference is new when the base branch has more copies of that line of code, in that file, than it had where your branch began; a second caller written exactly like the first counts. A line only moved within its file is not new, a file git sees as renamed is compared with the file it was, and editing only the comment beside a call does not make the call new.
+- Two functions are the same function when they have the same name and, for methods, the same receiver type, in the same file as it was where your branch began.
 - `leaks` finds patterns and the words on your list. It cannot know that a sentence gives away something private, and no hit does not mean no secret.
 - `--repo` fetches from GitHub over HTTPS and so works on public repositories. For a private one, use `--local`.
 - `owed` lists open items only, and counts what people wrote, not what they asked. A comment that needs no answer is listed too.

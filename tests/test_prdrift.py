@@ -6,11 +6,57 @@ import contextlib, io, json, os, shutil, stat, subprocess, sys, tempfile, unitte
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from prdrift import cli, drift, leaks  # noqa: E402
+from prdrift import gosrc, cli, drift, leaks  # noqa: E402
 
 URL_V1 = 'package store\n\nfunc PathToURL(p string) string {\n\treturn "file://" + p\n}\n'
 URL_PR = 'package store\n\nfunc PathToURL(p string) string {\n\treturn "file:///" + clean(p)\n}\n\nfunc clean(p string) string {\n\treturn p\n}\n'
 OTHER = 'package store\n\nfunc Unrelated() int {\n\treturn 1\n}\n'
+LIB = 'package store\n\nfunc Before() int {\n\treturn 0\n}\n\nfunc OldName(p string) string {\n\treturn p\n}\n'
+USE = 'package store\n\nfunc Use() string {\n\treturn OldName("x")\n}\n'
+LABEL = ('package store\n\nfunc ScanAll(xs []int) int {\n\tn := 0\nouter:\n\tfor _, x := range xs {\n\t\tif x < 0 {\n'
+         '\t\t\tcontinue outer\n\t\t}\n\t\tn += x\n\t}\n\treturn n\n}\n')
+CLIENT = 'package store\n\ntype Client struct{}\n\nfunc (c *Client) Get(k string) string {\n\treturn k\n}\n'
+GO_FILE = '''package store
+
+import "C"
+
+/*
+PathToURL returns a URL.
+func Fake() {}
+*/
+
+// Doc for A.
+func A(p string, dst *string) interface{} {
+	*dst = PathToURL(p) // trailing
+	u := "http://x/*not a comment*/" + `raw // still raw
+func NotAFunc() {
+` + string('"') + "}" + string('{')
+outer:
+	for {
+		break outer
+	}
+	return struct{}{}
+}
+
+// Doc for Push.
+func (s *Stack[T]) Push(
+	x T,
+) (chan struct{}, error) {
+	return nil, nil
+}
+
+type T struct {
+	F func() error
+}
+
+var handlers = map[string]func(){
+	"a": func() {},
+}
+
+func External(x int) int
+
+func last() {}
+'''
 RESTORE = 'package store\n\nfunc RestoreSource(p string) string {\n\treturn PathToURL(p)\n}\n'
 
 
@@ -103,6 +149,102 @@ class Drift(unittest.TestCase):
         self.assertEqual(r["same_function_edits"], ["url.go:PathToURL"])
         self.assertEqual(drift.flag(r), "READ")
 
+    def lib_case(self, v1, pr, base_file, base_text):
+        """lib.go is on the base; a pull request changes it; then the base gains or changes base_file."""
+        self.commit_on_main("lib.go", v1, "lib")
+        git(self.repo, "checkout", "-q", "-b", "p2")
+        write(self.repo, "lib.go", pr); git(self.repo, "commit", "-q", "-am", "the pull request")
+        git(self.repo, "checkout", "-q", "main")
+        self.commit_on_main(base_file, base_text, "the base moves")
+        return drift.scan(self.repo, "p2", "main")
+
+    def refs(self, r):
+        return [(x["symbol"], x["file"], x["line"]) for x in r["new_refs_code"]]
+
+    def test_a_renamed_function_is_searched_under_its_old_name(self):
+        r = self.lib_case(LIB, LIB.replace("func OldName", "func NewName"), "use.go", USE)
+        self.assertEqual((drift.flag(r), self.refs(r)), ("READ", [("OldName", "use.go", 4)]))
+
+    def test_a_removed_function_is_searched(self):
+        r = self.lib_case(LIB, LIB.split("func OldName")[0], "use.go", USE)
+        self.assertEqual((drift.flag(r), self.refs(r)), ("READ", [("OldName", "use.go", 4)]))
+
+    def test_a_change_below_a_label_belongs_to_its_function(self):
+        r = self.lib_case(LABEL, LABEL.replace("n += x", "n += 2 * x"), "use.go",
+                          "package store\n\nfunc Use() int {\n\treturn ScanAll(nil)\n}\n")
+        self.assertEqual((drift.flag(r), r["symbols"], self.refs(r)), ("READ", ["ScanAll"], [("ScanAll", "use.go", 4)]))
+
+    def test_a_pointer_assignment_is_code(self):
+        self.commit_on_main("save.go", "package store\n\nfunc SaveURL(p string, dst *string) {\n\t*dst = PathToURL(p)\n}\n", "save")
+        r = drift.scan(self.repo, "pr", "main")
+        self.assertEqual((drift.flag(r), self.refs(r)), ("READ", [("PathToURL", "save.go", 4)]))
+
+    def test_words_in_a_comment_are_not_a_reference(self):
+        self.commit_on_main("save.go", "package store\n\n/*\nPathToURL returns a URL.\n*/\n\n// PathToURL again.\nvar x = 1 // PathToURL\n", "prose")
+        r = drift.scan(self.repo, "pr", "main")
+        self.assertEqual((drift.flag(r), self.refs(r)), ("quiet", []))
+
+    def test_a_name_inside_a_string_still_counts(self):
+        self.commit_on_main("save.go", 'package store\n\nvar why = "PathToURL failed"\n', "a message")
+        r = drift.scan(self.repo, "pr", "main")
+        self.assertEqual((drift.flag(r), self.refs(r)), ("READ", [("PathToURL", "save.go", 3)]))
+
+    def test_a_comment_edited_beside_a_call_is_not_a_new_reference(self):
+        r = self.second_caller(RESTORE.replace("return PathToURL(p)", "return PathToURL(p) // as before"))
+        self.assertEqual((drift.flag(r), self.refs(r)), ("quiet", []))
+
+    def test_a_call_taken_out_of_a_comment_is_a_new_reference(self):
+        self.commit_on_main("restore.go", RESTORE.replace("\treturn PathToURL(p)", "\t// return PathToURL(p)\n\treturn p"), "call commented out")
+        git(self.repo, "checkout", "-q", "-b", "change")
+        write(self.repo, "url.go", URL_PR); git(self.repo, "commit", "-q", "-am", "re-spell PathToURL")
+        git(self.repo, "checkout", "-q", "main")
+        self.commit_on_main("restore.go", RESTORE, "call restored")
+        r = drift.scan(self.repo, "change", "main")
+        self.assertEqual((drift.flag(r), self.refs(r)), ("READ", [("PathToURL", "restore.go", 4)]))
+
+    def test_a_file_the_base_only_renamed_holds_no_new_reference(self):
+        self.commit_on_main("restore.go", RESTORE, "restore reads PathToURL")
+        git(self.repo, "checkout", "-q", "-b", "change")
+        write(self.repo, "url.go", URL_PR); git(self.repo, "commit", "-q", "-am", "re-spell PathToURL")
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "mv", "restore.go", "moved.go"); git(self.repo, "commit", "-q", "-m", "move the file")
+        r = drift.scan(self.repo, "change", "main")
+        self.assertEqual((drift.flag(r), self.refs(r)), ("quiet", []))
+
+    def test_only_a_name_too_common_to_search_is_unread(self):
+        r = self.lib_case(CLIENT, CLIENT.replace("return k", 'return "v:" + k'), "use.go",
+                          'package store\n\nfunc Use(c *Client) string {\n\treturn c.Get("x")\n}\n')
+        self.assertEqual((drift.flag(r), r["symbols"], r["symbols_skipped"]), ("unread", [], ["Get"]))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.main(["drift", "--local", self.repo, "--head", "p2"])
+        self.assertEqual(rc, 1)
+        self.assertIn("unread changes only functions whose names drift does not search (Get); it cannot tell", buf.getvalue())
+
+    def test_a_skipped_name_is_named_beside_the_ones_searched(self):
+        both = CLIENT + "\nfunc (c *Client) Lookup(k string) string {\n\treturn k\n}\n"
+        r = self.lib_case(both, both.replace("return k", 'return "v:" + k'), "other.go", OTHER + "\n// moved on\n")
+        self.assertEqual((drift.flag(r), r["symbols"], r["symbols_skipped"]), ("quiet", ["Lookup"], ["Get"]))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli.main(["drift", "--local", self.repo, "--head", "p2"])
+        self.assertIn("not searched, the name being too common or too short: Get", buf.getvalue())
+
+    def test_no_function_changed_is_unread(self):
+        limit = "package store\n\ntype Limit struct {\n\tMax int\n}\n"
+        r = self.lib_case(limit, limit.replace("Max int", "Max int64"), "use.go", "package store\n\nvar L = Limit{Max: 3}\n")
+        self.assertEqual(drift.flag(r), "unread")
+        self.assertIn("changes no function in its Go files (1 file changed)", drift.why_unread(r))
+
+    def test_methods_of_two_types_are_two_functions(self):
+        two = ("package store\n\ntype A struct{}\n\ntype B struct{}\n\nfunc (a A) Describe() string {\n\treturn \"a\"\n}\n"
+               "\nfunc (b *B) Describe() string {\n\treturn \"b\"\n}\n")
+        r = self.lib_case(two, two.replace('return "a"', 'return "A"'), "lib.go", two.replace('return "b"', 'return "B"'))
+        self.assertEqual((drift.flag(r), r["same_function_edits"]), ("look", []))
+        self.commit_on_main("lib.go", two.replace('return "b"', 'return "B"').replace('return "a"', 'return "aa"'), "and the other")
+        r = drift.scan(self.repo, "p2", "main")
+        self.assertEqual((drift.flag(r), r["same_function_edits"]), ("READ", ["lib.go:A.Describe"]))
+
     def test_look_when_only_a_test_refers_to_it(self):
         self.commit_on_main("url_test.go", 'package store\n\nfunc TestIt() {\n\t_ = PathToURL("x")\n}\n', "test")
         r = drift.scan(self.repo, "pr", "main")
@@ -158,10 +300,27 @@ class Drift(unittest.TestCase):
 
 
 class Parsing(unittest.TestCase):
-    def test_methods_and_common_names(self):
-        d = "+++ b/a.go\n@@ -1 +1 @@ func (s *Store) LoadRows(x int) {\n+func helperThing() {}\n+++ b/a_test.go\n@@ -1 +1 @@ func TestX() {\n"
-        self.assertEqual(dict(drift.funcs_in_diff(d)), {"a.go": {"LoadRows", "helperThing"}})
+    def test_common_names_are_not_searched(self):
         self.assertEqual(drift.searchable({"Get", "abc", "TestThing", "LoadRows"}), ["LoadRows"])
+
+    def test_functions_are_found_by_go_rules_not_by_how_a_line_begins(self):
+        self.assertEqual(gosrc.functions(GO_FILE), [
+            ("A", "", 11, 21),             # a label, a raw string holding a func line, and braces in strings and runes
+            ("Push", "Stack", 24, 28),     # a method of a generic type, its signature over several lines
+            ("External", "", 38, 38),      # declared without a body
+            ("last", "", 40, 40),
+        ])
+
+    def test_comments_are_taken_out_and_code_is_kept(self):
+        lines = gosrc.strip(GO_FILE).split("\n")
+        self.assertEqual(lines[5].strip(), "")                                   # prose inside /* */
+        self.assertEqual(lines[6].strip(), "")                                   # a func line inside /* */
+        self.assertEqual(lines[11].rstrip(), "\t*dst = PathToURL(p)")            # a pointer assigned, its comment gone
+        self.assertIn("/*not a comment*/", lines[12])                            # inside a string
+        self.assertIn("// still raw", lines[12])                                 # inside a raw string
+        self.assertEqual(len(gosrc.strip(GO_FILE)), len(GO_FILE))                # nothing moves
+        self.assertEqual(gosrc.strip('x := \'"\' // q "\n'), 'x := \'"\'       \n')
+        self.assertEqual(gosrc.strip("a /* open\nto the end"), "a        \n          ")
 
 
 class Leaks(unittest.TestCase):

@@ -84,8 +84,7 @@ def cmd_drift(a):
                 continue
             f = drift.flag(r)
             if f == "unread":
-                print("%-8s %-5s changes no Go file outside tests (%s changed); drift reads Go only, so it cannot tell"
-                      % (k, f, plural(len(r["files"]), "file")))
+                print("%-8s %-5s %s" % (k, f, drift.why_unread(r)))
                 continue
             print("%-8s %-5s base is %s ahead; %s; %s in code, %d in tests"
                   % (k, f, plural(r["base_ahead"], "commit"), plural(len(r["same_function_edits"]), "same-function edit"),
@@ -94,6 +93,8 @@ def cmd_drift(a):
                 print("           the base also changed  %s" % x)
             for x in r["new_refs_code"][:25]:
                 print("           the base now calls     %s  at %s:%d  | %s" % (x["symbol"], x["file"], x["line"], x["text"]))
+            if r["symbols_skipped"]:
+                print("           not searched, the name being too common or too short: %s" % ", ".join(r["symbols_skipped"]))
             if r["symbols_not_searched"]:
                 print("           %s not searched (raise --max-symbols)" % plural(r["symbols_not_searched"], "changed function was", "changed functions were"))
     flags = [drift.flag(r) for _, r in rows]
@@ -114,7 +115,7 @@ def cmd_leaks(a):
     else:
         for h in hits:
             print("%s:%d  %s  %s" % (h["file"], h["line"], h["kind"], h["match"]))
-        print("%d hit(s) in %d file(s)%s" % (len(hits), len(a.files), "" if a.config else "; no private word list was given, so only generic patterns were tried"))
+        print("%d hit(s) in %d file(s)%s" % (len(hits), len(a.files), "" if a.config else "; no private word list was given, so only the built-in patterns were tried"))
     return 1 if hits else 0
 
 

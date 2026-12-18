@@ -5,11 +5,14 @@ says nothing when the base branch has added a new caller of a function your
 pull request rewrites, in a file the pull request does not touch: there is
 nothing for it to combine. This module looks for that, with git alone and no model.
 
-Go source only, for now: function names are read from diff hunk headers. A pull
-request that changes files but no Go file outside tests is flagged "unread",
-never "quiet". A flag is a place to read, not a verdict.
+Go source only, for now. The functions are the ones a file declares with `func`
+at its top level, and comments are told from code by Go's own rules (gosrc.py).
+A pull request in which no function can be searched is flagged "unread", never
+"quiet". A flag is a place to read, not a verdict.
 """
 import collections, os, re, subprocess
+
+from . import gosrc
 
 # Names too common to search for: every hit would be noise.
 STOP = {
@@ -18,8 +21,8 @@ STOP = {
     "Init", "Status", "Update", "Create", "Delete", "Find", "Parse", "Format", "Check", "Apply", "Execute",
     "Unwrap", "Commit",
 }
-FUNC_IN_HUNK = re.compile(r"@@.*?@@\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)")
-FUNC_ADDED = re.compile(r"\+func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)")
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
+EVERY_LINE = [(1, 10 ** 9)]
 
 
 def sh(args, cwd=None, check=True, timeout=3600):
@@ -31,78 +34,121 @@ def sh(args, cwd=None, check=True, timeout=3600):
     return r.stdout
 
 
+def raw(args, cwd):
+    """A git command's output as text, whatever bytes a file holds."""
+    r = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
+
+
 def is_code(path):
     return path.endswith(".go") and not path.endswith("_test.go")
 
 
-def funcs_in_diff(diff_text):
-    """file -> names of functions a unified diff (made with -U0) changes or adds."""
-    res = collections.defaultdict(set)
-    cur = None
-    for line in diff_text.split("\n"):
-        if line.startswith("+++ "):
-            cur = line[6:] if line.startswith("+++ b/") else None
-            continue
-        if not cur or not is_code(cur):
-            continue
-        m = FUNC_IN_HUNK.search(line) if line.startswith("@@") else (FUNC_ADDED.match(line) if line.startswith("+func") else None)
-        if m:
-            res[cur].add(m.group(1))
+def changed_files(repo, a, b):
+    """The Go files that differ between two commits, as (path at a or None, path at b or None).
+    A file git sees as renamed is one pair, so its unchanged lines are not taken for new ones."""
+    tok = raw(["git", "diff", "--name-status", "-M", "-z", "--no-ext-diff", a, b, "--", "*.go"], repo).split("\0")
+    pairs, i = [], 0
+    while i + 1 < len(tok) and tok[i]:
+        kind = tok[i][0]
+        if kind in "RC" and i + 2 < len(tok):
+            pairs.append((tok[i + 1], tok[i + 2]))
+            i += 3
+        else:
+            pairs.append((None, tok[i + 1]) if kind == "A" else (tok[i + 1], None) if kind == "D" else (tok[i + 1], tok[i + 1]))
+            i += 2
+    return pairs
+
+
+def blob(repo, rev, path):
+    return raw(["git", "cat-file", "blob", "%s:%s" % (rev, path)], repo)
+
+
+def changed_ranges(repo, a, old, b, new):
+    """The lines git's diff of one file changes: ([(first, last)] in a's copy, the same in b's copy)."""
+    if old is None or new is None:
+        return ([] if old is None else EVERY_LINE), ([] if new is None else EVERY_LINE)
+    out = raw(["git", "diff", "-U0", "--no-color", "--no-ext-diff", "%s:%s" % (a, old), "%s:%s" % (b, new)], repo)
+    before, after = [], []
+    for m in HUNK.finditer(out):
+        for first, count, ranges in ((m.group(1), m.group(2), before), (m.group(3), m.group(4), after)):
+            count = 1 if count is None else int(count)
+            if count:
+                ranges.append((int(first), int(first) + count - 1))
+    return before, after
+
+
+def funcs_changed(repo, a, b, pairs):
+    """path -> {(receiver type, name)} for each function with a changed line between a and b:
+    its body or signature edited, or the function added, removed or renamed. The path is the
+    file's path at a, or at b for a file that a does not have."""
+    res = {}
+    for old, new in pairs:
+        before, after = changed_ranges(repo, a, old, b, new)
+        found = set()
+        for rev, path, ranges in ((a, old, before), (b, new, after)):
+            if path is None or not ranges:
+                continue
+            for name, receiver, first, last in gosrc.functions(blob(repo, rev, path)):
+                if any(lo <= last and first <= hi for lo, hi in ranges):
+                    found.add((receiver, name))
+        if found:
+            res[old or new] = found
     return res
 
 
-def funcs_changed(repo, a, b, files=None):
-    out = sh(["git", "diff", "-U0", "--no-color", a, b, "--"] + (files if files else ["*.go"]), cwd=repo, check=False)
-    return funcs_in_diff(out)
+def files_naming(repo, rev, symbols):
+    """The Go files at rev that hold any of the names as a whole word."""
+    args = ["git", "grep", "-l", "-z", "-w", "-F"]
+    for s in symbols:
+        args += ["-e", s]
+    out = raw(args + [rev, "--", "*.go"], repo)      # git grep exits 1 when nothing matches
+    return {x[len(rev) + 1:] for x in out.split("\0") if x.startswith(rev + ":")}
 
 
-def grep(repo, rev, symbol):
-    r = subprocess.run(["git", "grep", "-n", "-w", "-F", symbol, rev, "--", "*.go"], cwd=repo,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-    out = []
-    for line in r.stdout.split("\n"):
-        parts = line.split(":", 3)
-        if len(parts) == 4:
-            out.append((parts[1], parts[2], parts[3].strip()))
-    return out
+def new_references(repo, base, tip, symbols):
+    """The lines of code at tip that name one of the symbols and were not there at base.
 
-
-ADDED = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
-
-
-def added_lines(repo, a, b, path):
-    """The line numbers, in b's copy of path, that git's diff from a to b marks as added."""
-    out = sh(["git", "diff", "-U0", "--no-color", a, b, "--", path], cwd=repo, check=False)
-    nums = set()
-    for m in ADDED.finditer(out):
-        start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
-        nums.update(range(start, start + count))
-    return nums
-
-
-def new_references(repo, base, tip, symbol):
-    """Lines at tip that name symbol and were not there at base, as (file, line number, text).
-
-    A line counts as new when tip has more copies of it, in that file, than base had: a second
-    caller written exactly like the first is one more copy. Which copies are the new ones is
-    read from git's diff (the added lines first). A line only moved within its file is as many
-    copies as before, and is not new. Comment lines and the function's own definition are left out."""
-    before = collections.Counter((p, c) for p, _, c in grep(repo, base, symbol))
-    after = collections.defaultdict(list)
-    for p, ln, c in grep(repo, tip, symbol):
-        after[(p, c)].append(int(ln))
-    definition = re.compile(r"func\s+(\([^)]*\)\s*)?" + re.escape(symbol) + r"\b")
-    added, out = {}, []
-    for (p, c), lines in after.items():
-        extra = len(lines) - before[(p, c)]
-        if extra <= 0 or c.startswith(("//", "*", "/*")) or definition.match(c):
+    Only files that differ between the two can hold one. Comments are taken out first, by Go's
+    rules, so a line is compared by its code alone: a call is new when tip has more copies of
+    that line of code, in that file, than base had. A second caller written exactly like the
+    first is one more copy; which copy is the new one is read from git's diff. A line only moved
+    within its file is as many copies as before. A function's own declaration is not a reference
+    to it. A name inside a string still counts."""
+    if not symbols:
+        return []
+    holding = files_naming(repo, tip, symbols)
+    refs = []
+    for old, new in changed_files(repo, base, tip):
+        if new is None or new not in holding:
             continue
-        if before[(p, c)]:
-            if p not in added:
-                added[p] = added_lines(repo, base, tip, p)
-            lines = sorted(lines, key=lambda n: (n not in added[p], n))
-        out += [(p, n, c) for n in lines[:extra]]
-    return sorted(out)
+        after_text = blob(repo, tip, new)
+        shown = after_text.split("\n")
+        after_code = gosrc.strip(after_text).split("\n")
+        before_code = gosrc.strip(blob(repo, base, old)).split("\n") if old else []
+        added = None
+        for s in symbols:
+            if s not in after_text:
+                continue
+            word = re.compile(r"(?<!\w)%s(?!\w)" % re.escape(s))
+            def names(c):          # the line names s, and is not a declaration of a function called s
+                return word.search(c) and (gosrc.declared(c) or ("",))[0] != s
+            before = collections.Counter(c.strip() for c in before_code if names(c))
+            after = collections.defaultdict(list)
+            for n, c in enumerate(after_code, 1):
+                if names(c):
+                    after[c.strip()].append(n)
+            for code, lines in after.items():
+                extra = len(lines) - before[code]
+                if extra <= 0:
+                    continue
+                if before[code]:
+                    if added is None:
+                        ranges = changed_ranges(repo, base, old, tip, new)[1]
+                        added = {n for lo, hi in ranges for n in range(lo, min(hi, len(shown)) + 1)}
+                    lines = sorted(lines, key=lambda n: (n not in added, n))
+                refs += [{"symbol": s, "file": new, "line": n, "text": shown[n - 1].strip()[:150]} for n in sorted(lines[:extra])]
+    return sorted(refs, key=lambda r: (r["symbol"], r["file"], r["line"]))
 
 
 def searchable(names):
@@ -120,22 +166,23 @@ def scan(repo, head, base_branch, max_symbols=30):
     except RuntimeError:
         return {"error": "no merge-base found (history may be too shallow)"}
     files = [f for f in sh(["git", "diff", "--name-only", base, head], cwd=repo).split("\n") if f]
-    code = [f for f in files if is_code(f)]
+    pairs = [(o, n) for o, n in changed_files(repo, base, head) if any(p and is_code(p) for p in (o, n))]
+    code = sorted({n or o for o, n in pairs})
+    paths = sorted({p for pair in pairs for p in pair if p})        # where the base may have touched them
     behind = int(sh(["git", "rev-list", "--count", "%s..%s" % (base, base_branch)], cwd=repo).strip() or 0)
     commits = []
-    if code:
-        commits = [x for x in sh(["git", "log", "--format=%h|%cs|%s", "%s..%s" % (base, base_branch), "--"] + code, cwd=repo).split("\n") if x]
-    pr_funcs = funcs_changed(repo, base, head)
-    base_funcs = funcs_changed(repo, base, base_branch, code) if code else {}
-    same = sorted("%s:%s" % (f, n) for f, names in pr_funcs.items() for n in names if n in base_funcs.get(f, set()))
-    symbols = searchable({n for names in pr_funcs.values() for n in names})
-    refs = []
-    for s in symbols[:max_symbols]:
-        refs += [{"symbol": s, "file": p, "line": ln, "text": c[:150]}
-                 for p, ln, c in new_references(repo, base, base_branch, s)]
+    if paths:
+        commits = [x for x in sh(["git", "log", "--format=%h|%cs|%s", "%s..%s" % (base, base_branch), "--"] + paths, cwd=repo).split("\n") if x]
+    pr_funcs = funcs_changed(repo, base, head, pairs)
+    base_funcs = funcs_changed(repo, base, base_branch, [(o, n) for o, n in changed_files(repo, base, base_branch) if (o or n) in pr_funcs])
+    same = sorted("%s:%s" % (f, ".".join(x for x in fn if x)) for f, fns in pr_funcs.items() for fn in fns if fn in base_funcs.get(f, set()))
+    names = {name for fns in pr_funcs.values() for _, name in fns}
+    symbols = searchable(names)
+    refs = new_references(repo, base, base_branch, symbols[:max_symbols])
     return {
         "merge_base": base[:10], "base_ahead": behind, "files": files, "code_files": code,
         "base_commits_same_files": commits, "same_function_edits": same, "symbols": symbols,
+        "symbols_skipped": sorted(names - set(symbols)),
         "symbols_not_searched": max(0, len(symbols) - max_symbols),
         "new_refs_code": [r for r in refs if not r["file"].endswith("_test.go")],
         "new_refs_tests": [r for r in refs if r["file"].endswith("_test.go")],
@@ -144,17 +191,29 @@ def scan(repo, head, base_branch, max_symbols=30):
 
 def flag(result):
     """READ: the base changed a function this pull request changes, or added a reference to one.
-    look: the base touched the same files, or added a reference in a test. quiet: neither.
-    unread: the pull request changes files, none of them Go source outside tests."""
+    unread: drift had nothing it could search, because the pull request changes files but no
+    Go source outside tests, or no function in it, or only functions whose names it does not
+    search. look: the base touched the same files, or added a reference in a test. quiet: none
+    of these."""
     if "error" in result:
         return "error"
-    if result["files"] and not result["code_files"]:
-        return "unread"
     if result["same_function_edits"] or result["new_refs_code"]:
         return "READ"
+    if result["files"] and not result["symbols"]:
+        return "unread"
     if result["base_commits_same_files"] or result["new_refs_tests"]:
         return "look"
     return "quiet"
+
+
+def why_unread(result):
+    """One clause for an unread pull request: what it changes that drift could not search."""
+    count = "%d file%s changed" % (len(result["files"]), "" if len(result["files"]) == 1 else "s")
+    if not result["code_files"]:
+        return "changes no Go file outside tests (%s); drift reads Go only, so it cannot tell" % count
+    if not result["symbols_skipped"]:
+        return "changes no function in its Go files (%s); drift searches for functions, so it cannot tell" % count
+    return "changes only functions whose names drift does not search (%s); it cannot tell" % ", ".join(result["symbols_skipped"])
 
 
 def parse_symref(ls_remote_output):
