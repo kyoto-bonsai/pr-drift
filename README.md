@@ -168,4 +168,4 @@ These readers come from the practice of keeping a set of open pull requests curr
 
 MIT. See `LICENSE`.
 
-Andrew Steven Pierce orchestrates the AI agents that drafted this, and is accountable for them.
+Andrew Steven Pierce orchestrates the AI agents that found and drafted this, and is accountable for them.
