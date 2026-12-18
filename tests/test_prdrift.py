@@ -66,6 +66,37 @@ class Drift(unittest.TestCase):
         self.assertEqual(r["same_function_edits"], [])
         git(self.repo, "merge", "-q", "--no-edit", "pr")      # git itself raises nothing
 
+    def second_caller(self, text):
+        """The base already calls PathToURL once; the pull request branches there; the base then becomes `text`."""
+        self.commit_on_main("restore.go", RESTORE, "restore reads PathToURL")
+        git(self.repo, "checkout", "-q", "-b", "change")
+        write(self.repo, "url.go", URL_PR); git(self.repo, "commit", "-q", "-am", "re-spell PathToURL")
+        git(self.repo, "checkout", "-q", "main")
+        self.commit_on_main("restore.go", text, "change restore.go")
+        return drift.scan(self.repo, "change", "main")
+
+    def test_a_second_caller_written_like_the_first_is_a_new_reference(self):
+        preview = "func PreviewSource(p string) string {\n\treturn PathToURL(p)\n}\n"
+        r = self.second_caller(RESTORE + "\n" + preview)                       # added below the first caller
+        self.assertEqual(drift.flag(r), "READ")
+        self.assertEqual([(x["file"], x["line"], x["text"]) for x in r["new_refs_code"]], [("restore.go", 8, "return PathToURL(p)")])
+
+    def test_the_new_copy_is_the_one_reported_wherever_it_was_added(self):
+        preview = "func PreviewSource(p string) string {\n\treturn PathToURL(p)\n}\n"
+        r = self.second_caller(RESTORE.replace("func RestoreSource", preview + "\nfunc RestoreSource"))   # added above it
+        self.assertEqual([(x["file"], x["line"]) for x in r["new_refs_code"]], [("restore.go", 4)])
+
+    def test_a_caller_only_moved_within_its_file_is_not_a_new_reference(self):
+        other = "func Other() int {\n\treturn 2\n}\n"
+        self.commit_on_main("restore.go", RESTORE + "\n" + other, "two functions")
+        git(self.repo, "checkout", "-q", "-b", "change")
+        write(self.repo, "url.go", URL_PR); git(self.repo, "commit", "-q", "-am", "re-spell PathToURL")
+        git(self.repo, "checkout", "-q", "main")
+        head, caller = RESTORE.split("\n\n", 1)
+        self.commit_on_main("restore.go", head + "\n\n" + other + "\n" + caller, "swap the two functions")
+        r = drift.scan(self.repo, "change", "main")
+        self.assertEqual((drift.flag(r), r["new_refs_code"]), ("quiet", []))
+
     def test_read_when_base_edits_the_same_function(self):
         self.commit_on_main("url.go", URL_V1.replace('"file://" + p', '"file://" + p // note'), "touch PathToURL")
         r = drift.scan(self.repo, "pr", "main")

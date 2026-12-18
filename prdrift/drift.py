@@ -67,6 +67,44 @@ def grep(repo, rev, symbol):
     return out
 
 
+ADDED = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
+
+
+def added_lines(repo, a, b, path):
+    """The line numbers, in b's copy of path, that git's diff from a to b marks as added."""
+    out = sh(["git", "diff", "-U0", "--no-color", a, b, "--", path], cwd=repo, check=False)
+    nums = set()
+    for m in ADDED.finditer(out):
+        start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+        nums.update(range(start, start + count))
+    return nums
+
+
+def new_references(repo, base, tip, symbol):
+    """Lines at tip that name symbol and were not there at base, as (file, line number, text).
+
+    A line counts as new when tip has more copies of it, in that file, than base had: a second
+    caller written exactly like the first is one more copy. Which copies are the new ones is
+    read from git's diff (the added lines first). A line only moved within its file is as many
+    copies as before, and is not new. Comment lines and the function's own definition are left out."""
+    before = collections.Counter((p, c) for p, _, c in grep(repo, base, symbol))
+    after = collections.defaultdict(list)
+    for p, ln, c in grep(repo, tip, symbol):
+        after[(p, c)].append(int(ln))
+    definition = re.compile(r"func\s+(\([^)]*\)\s*)?" + re.escape(symbol) + r"\b")
+    added, out = {}, []
+    for (p, c), lines in after.items():
+        extra = len(lines) - before[(p, c)]
+        if extra <= 0 or c.startswith(("//", "*", "/*")) or definition.match(c):
+            continue
+        if before[(p, c)]:
+            if p not in added:
+                added[p] = added_lines(repo, base, tip, p)
+            lines = sorted(lines, key=lambda n: (n not in added[p], n))
+        out += [(p, n, c) for n in lines[:extra]]
+    return sorted(out)
+
+
 def searchable(names):
     return sorted(n for n in names if n not in STOP and len(n) >= 4
                   and not re.match(r"(Test|Benchmark|Example|Fuzz)", n))
@@ -93,13 +131,8 @@ def scan(repo, head, base_branch, max_symbols=30):
     symbols = searchable({n for names in pr_funcs.values() for n in names})
     refs = []
     for s in symbols[:max_symbols]:
-        before = {(p, c) for p, _, c in grep(repo, base, s)}
-        for p, ln, c in grep(repo, base_branch, s):
-            if (p, c) in before or c.startswith(("//", "*", "/*")):
-                continue
-            if re.match(r"func\s+(\([^)]*\)\s*)?" + re.escape(s) + r"\b", c):
-                continue
-            refs.append({"symbol": s, "file": p, "line": int(ln), "text": c[:150]})
+        refs += [{"symbol": s, "file": p, "line": ln, "text": c[:150]}
+                 for p, ln, c in new_references(repo, base, base_branch, s)]
     return {
         "merge_base": base[:10], "base_ahead": behind, "files": files, "code_files": code,
         "base_commits_same_files": commits, "same_function_edits": same, "symbols": symbols,

@@ -132,7 +132,7 @@ python3 -m prdrift --help
 Run the commands above from that folder.
 
 ```
-python3 -m unittest discover -s tests      # 63 tests, no network
+python3 -m unittest discover -s tests      # 66 tests, no network
 ```
 
 `owed`, `checks` and `credit` read GitHub's REST API. Without a token GitHub allows 60 requests an hour, which `owed` can use up on a busy repository. Set `GITHUB_TOKEN` to a token that can read public repositories. It is sent only to `api.github.com`, never on a redirect to another host. Spaces and line breaks around it are removed; a value that cannot be a GitHub token (shorter than 8 characters, or holding anything but letters, digits, `_`, `.` and `-`) is refused before any request is made. Everything this tool writes to standard error, and its usage and help text, has an accepted token's value taken out first.
@@ -151,6 +151,7 @@ Every command takes `--json`. Every command exits with one of three statuses, so
 - Names shorter than four letters, very common names such as `Get` or `Run`, and names that begin with `Test`, `Benchmark`, `Example` or `Fuzz` are not searched: every hit would be noise.
 - Of the names left, it searches at most 30 per pull request unless you raise `--max-symbols`, and it says how many it left out.
 - A reference is matched by name. A different function with the same name in another package will be flagged too.
+- A reference is new when the base branch has more copies of that line, in that file, than it had where your branch began; a second caller written exactly like the first counts. Comment lines and the function's own definition are left out, and a line only moved within its file is not new.
 - `leaks` finds patterns and the words on your list. It cannot know that a sentence gives away something private, and no hit does not mean no secret.
 - `--repo` fetches from GitHub over HTTPS and so works on public repositories. For a private one, use `--local`.
 - `owed` lists open items only, and counts what people wrote, not what they asked. A comment that needs no answer is listed too.
