@@ -55,6 +55,24 @@ class SecretPattern(unittest.TestCase):
         self.assertEqual(self.kinds('token: "<your token>"'), [])
         self.assertEqual(self.kinds("the password = short"), [])
 
+    def test_names_inside_longer_names_and_json_keys(self):
+        v = "Zq8" * 6
+        for text in ('client_secret = "%s"' % v, 'GITHUB_TOKEN=%s' % v, '"api_key": "%s"' % v, 'db.password := "%s"' % v):
+            self.assertEqual(self.kinds(text), ["secret_assignment"], text)
+
+    def test_what_the_readme_says_is_not_caught(self):
+        self.assertEqual(self.kinds('key="abcdefgh"'), [])
+        self.assertEqual(self.kinds('password="two words"'), [])
+        self.assertEqual(self.kinds("token=abcdefgh.ijklmnop"), [])
+
+    def test_web_tokens_and_more_private_addresses(self):
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl"
+        self.assertEqual(self.kinds("Authorization: Bearer " + jwt), ["json_web_token"])
+        self.assertEqual(self.kinds("the box at 100.101.102.103"), ["private_ipv4"])
+        self.assertEqual(self.kinds("a public 100.128.0.1 and 100.63.0.1"), [])
+        self.assertEqual(self.kinds("peer fd12:3456:789a::1 is up"), ["private_ipv6"])
+        self.assertEqual(self.kinds("public 2001:db8::1 and a word like feed:beef"), [])
+
     def test_short_hits_show_one_character(self):
         self.assertEqual(leaks.mask("abcdefgh"), "a*******")
         self.assertEqual(leaks.mask("abcdefghijklmnopqr"), "ab" + "*" * 14 + "qr")
@@ -93,6 +111,19 @@ class WordListAndRepositoryErrors(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("--config %s is not valid JSON" % p, err)
         self.assertNotIn("Traceback", err)
+
+    def test_a_word_list_of_the_wrong_shape_is_status_2(self):
+        p = self.config('{"literals": 5}')
+        rc, _, err = run(["leaks", "--config", p, self.target])
+        self.assertEqual(rc, 2)
+        self.assertIn('"literals" must be a list of strings', err)
+        self.assertNotIn("Traceback", err)
+
+    def test_a_fault_in_the_tool_is_status_2_not_1(self):
+        with mock.patch.object(leaks, "scan_text", side_effect=TypeError("boom")):
+            rc, _, err = run(["leaks", self.target])
+        self.assertEqual(rc, 2)
+        self.assertIn("unexpected TypeError", err)
 
     def test_a_pattern_that_does_not_compile_is_named(self):
         p = self.config('{"regexes": ["abc("]}')

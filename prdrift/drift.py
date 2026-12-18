@@ -1,6 +1,7 @@
 """Find pull requests that still merge cleanly but may have changed in meaning.
 
-Git reports a conflict only when two changes touch the same lines. It says
+Git reports a conflict when two changes touch the same lines, or change the
+same file in ways it cannot combine (two different renames, say). It says
 nothing when the base branch has added a new caller of a function your pull
 request rewrites. This module looks for that, with git alone and no model.
 
@@ -72,6 +73,9 @@ def searchable(names):
 
 def scan(repo, head, base_branch, max_symbols=30):
     """Compare one pull request head with the base branch. Returns a dict; see flag()."""
+    for ref in (head, base_branch):
+        if sh(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"], cwd=repo, check=False).strip() == "":
+            return {"error": "no branch or commit named %s in %s" % (ref, repo)}
     try:
         base = sh(["git", "merge-base", head, base_branch], cwd=repo).strip()
     except RuntimeError:

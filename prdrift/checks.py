@@ -1,32 +1,64 @@
 """Required checks: which checks the base branch requires, and where your pull request stands on each.
 
-The base branch's required checks come from GitHub's branch endpoint, which
-gathers both rulesets and classic branch protection. Each one is matched by
-name to the check runs and commit statuses on the pull request's head commit.
+The required checks come from the two places GitHub keeps them: classic branch
+protection (the branch endpoint) and rulesets (the branch rules endpoint).
+Each name is matched to the check runs and commit statuses of that name on the
+pull request's head commit. A name reported both ways must pass both ways, as
+GitHub requires.
+
+green means every required check this reader can see has passed. A project can
+also stop a merge in ways these two endpoints do not show, so green is not a
+promise that the pull request can merge.
 """
+import urllib.error
 
 PASS = {"success", "neutral", "skipped"}
 
 
 def required(gh, repo, branch):
+    """(sorted required names, protected?) from branch protection and rulesets together."""
     b = gh.get("/repos/%s/branches/%s" % (repo, branch))
     rsc = (b.get("protection") or {}).get("required_status_checks") or {}
     names = [c["context"] for c in rsc.get("checks", [])] + list(rsc.get("contexts", []))
-    return sorted(set(names)), bool(b.get("protected"))
+    try:
+        rules = gh.pages("/repos/%s/rules/branches/%s" % (repo, branch))
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        rules = []
+    for rule in rules:
+        if rule.get("type") == "required_status_checks":
+            names += [c["context"] for c in (rule.get("parameters") or {}).get("required_status_checks", [])]
+    return sorted(set(names)), bool(b.get("protected")) or bool(rules)
+
+
+def worst(states):
+    """One state for a name reported more than once: a failure beats pending, pending beats a pass."""
+    bad = [s for s in states if s not in PASS and s != "pending"]
+    if bad:
+        return bad[0]
+    if "pending" in states:
+        return "pending"
+    return states[0]
 
 
 def head_results(gh, repo, sha):
-    """name -> (state, url) for the newest check run or status of each name on one commit."""
-    out = {}
+    """name -> (state, url) on one commit: the newest check run of each name and the
+    commit status of each name, combined so that both must pass."""
+    newest = {}
     runs = gh.pages("/repos/%s/commits/%s/check-runs" % (repo, sha), key="check_runs")
     for r in sorted(runs, key=lambda r: r.get("started_at") or ""):
         state = r["conclusion"] if r["status"] == "completed" else "pending"
-        out[r["name"]] = (state or "pending", r.get("html_url", ""))
-    st = gh.get("/repos/%s/commits/%s/status" % (repo, sha))
-    for s in st.get("statuses", []):
-        if s["context"] not in out:
-            state = {"success": "success", "pending": "pending"}.get(s["state"], "failure")
-            out[s["context"]] = (state, s.get("target_url") or "")
+        newest[r["name"]] = (state or "pending", r.get("html_url", ""))
+    found = {name: [v] for name, v in newest.items()}
+    # The combined status holds the latest status of each name; it is paged like any list.
+    for s in gh.pages("/repos/%s/commits/%s/status" % (repo, sha), key="statuses"):
+        state = {"success": "success", "pending": "pending"}.get(s["state"], "failure")
+        found.setdefault(s["context"], []).append((state, s.get("target_url") or ""))
+    out = {}
+    for name, vs in found.items():
+        state = worst([st for st, _ in vs])
+        out[name] = (state, next(u for st, u in vs if st == state))
     return out
 
 
@@ -47,8 +79,9 @@ def scan(gh, repo, number):
 
 
 def verdict(r):
-    """green: every required check passed. red: one failed. waiting: one has not finished or not reported.
-    unknown: the branch lists no required checks that this reader can see."""
+    """green: every required check this reader can see passed. red: one failed.
+    waiting: one has not finished or not reported. unknown: the branch lists no
+    required checks that this reader can see."""
     if not r["required_known"]:
         return "unknown"
     states = [x["state"] for x in r["required"]]

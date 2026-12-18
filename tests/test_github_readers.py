@@ -1,9 +1,10 @@
 """The three GitHub readers, against canned API answers. No network."""
-import os, sys, unittest
+import os, sys, unittest, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from prdrift import checks, credit, owed  # noqa: E402
+from prdrift.github import GitHub  # noqa: E402
 
 
 class Fake:
@@ -18,7 +19,7 @@ class Fake:
             raise KeyError(key)
         return self.routes[key]
 
-    def pages(self, path, params=None, key=None, limit=1000):
+    def pages(self, path, params=None, key=None, limit=1000, cap=None):
         data = self.get(path, params)
         return data.get(key, []) if key else data
 
@@ -39,8 +40,8 @@ class Owed(unittest.TestCase):
             "/repos/o/r/issues/1/comments": [{"created_at": "2026-01-02T00:00:00Z", "user": user("ann")},
                                              {"created_at": "2026-01-03T00:00:00Z", "user": user("me")}],
             "/repos/o/r/issues/2/comments": [{"created_at": "2026-01-02T00:00:00Z", "user": user("me")}],
-            "/repos/o/r/pulls/2/reviews": [{"submitted_at": "2026-01-04T00:00:00Z", "user": user("bob"), "state": "CHANGES_REQUESTED", "body": ""}],
-            "/repos/o/r/pulls/2/comments": [{"created_at": "2026-01-04T00:00:01Z", "user": user("bob")}],
+            "/repos/o/r/pulls/2/reviews": [{"id": 77, "submitted_at": "2026-01-04T00:00:00Z", "user": user("bob"), "state": "CHANGES_REQUESTED", "body": ""}],
+            "/repos/o/r/pulls/2/comments": [{"created_at": "2026-01-04T00:00:01Z", "user": user("bob"), "pull_request_review_id": 77}],
             "/repos/o/r/issues/3/comments": [{"created_at": "2026-01-05T00:00:00Z", "user": user("ci[bot]", bot=True)}],
             "/repos/o/r/pulls/3/reviews": [{"submitted_at": "2026-01-05T00:00:00Z", "user": user("bob"), "state": "APPROVED", "body": ""}],
             "/repos/o/r/pulls/3/comments": [],
@@ -49,7 +50,15 @@ class Owed(unittest.TestCase):
     def test_only_items_where_a_person_spoke_after_you(self):
         rows = owed.scan(self.gh, "me", ["o/r"])
         self.assertEqual([r["number"] for r in rows], [2])
-        self.assertEqual((rows[0]["last_by"], rows[0]["unanswered"]), ("bob", 2))
+        # One review with one inline comment and no words of its own: one thing written, not two.
+        self.assertEqual((rows[0]["last_by"], rows[0]["unanswered"], rows[0]["last_kind"]), ("bob", 1, "review comment"))
+
+    def test_a_bare_change_request_still_counts(self):
+        gh = Fake({"/repos/o/r/issues/4/comments": [],
+                   "/repos/o/r/pulls/4/reviews": [{"id": 78, "submitted_at": "2026-01-04T00:00:00Z", "user": user("bob"),
+                                                   "state": "CHANGES_REQUESTED", "body": ""}],
+                   "/repos/o/r/pulls/4/comments": []})
+        self.assertEqual(owed.events(gh, "o/r", 4, True), [("2026-01-04T00:00:00Z", "bob", "review changes_requested")])
 
     def test_an_item_you_never_spoke_on_counts_from_its_opening(self):
         item = {"number": 9, "title": "t", "user": user("ann"), "created_at": "2026-01-01T00:00:00Z", "html_url": "u"}
@@ -57,8 +66,9 @@ class Owed(unittest.TestCase):
 
 
 class Checks(unittest.TestCase):
-    def gh(self, runs, statuses=(), required=("build", "lint")):
+    def gh(self, runs, statuses=(), required=("build", "lint"), rules=()):
         return Fake({
+            "/repos/o/r/rules/branches/main": list(rules),
             "/repos/o/r/pulls/5": {"head": {"sha": "abc123def456"}, "base": {"ref": "main"}},
             "/repos/o/r/branches/main": {"protected": True, "protection": {"required_status_checks": {
                 "checks": [{"context": n} for n in required], "contexts": []}}},
@@ -91,6 +101,16 @@ class Checks(unittest.TestCase):
     def test_no_visible_requirement_is_unknown_not_green(self):
         self.assertEqual(checks.verdict(checks.scan(self.gh([self.run_("build")], required=()), "o/r", 5)), "unknown")
 
+    def test_a_name_reported_both_ways_must_pass_both_ways(self):
+        bad = {"context": "build", "state": "failure"}
+        r = checks.scan(self.gh([self.run_("build"), self.run_("lint")], [bad]), "o/r", 5)
+        self.assertEqual(([x["state"] for x in r["required"]], checks.verdict(r)), (["failure", "success"], "red"))
+
+    def test_a_ruleset_requirement_is_read_too(self):
+        rule = {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "docs"}]}}
+        r = checks.scan(self.gh([self.run_("build"), self.run_("lint")], rules=[rule]), "o/r", 5)
+        self.assertEqual(([x["name"] for x in r["required"]], checks.verdict(r)), (["build", "docs", "lint"], "waiting"))
+
 
 class Credit(unittest.TestCase):
     def gh(self, commit, parents=1, own=()):
@@ -116,6 +136,12 @@ class Credit(unittest.TestCase):
         c = self.commit("maint", "fix\n\nCo-authored-by: Pat Example <pat@example.com>")
         self.assertEqual(credit.scan(self.gh(c), "me", "o/r")[0]["credit"], "co-author")
 
+    def test_an_address_at_another_domain_is_not_you(self):
+        c = {"commit": {"message": "Co-authored-by: Other <me@example.org>"}}
+        self.assertIsNone(credit.credited_in(c, "me", {"me", "pat example"}, 42))
+        c = {"commit": {"message": "Co-authored-by: Other <me@users.noreply.github.com>"}}
+        self.assertEqual(credit.credited_in(c, "me", {"me", "pat example"}, 42), "co-author")
+
     def test_landed_without_your_name(self):
         rows = credit.scan(self.gh(self.commit("maint", "fix, thanks to a report")), "me", "o/r")
         self.assertEqual((rows[0]["credit"], rows[0]["on_base"]), ("none", True))
@@ -123,6 +149,41 @@ class Credit(unittest.TestCase):
     def test_a_merge_commit_reads_your_own_commits(self):
         rows = credit.scan(self.gh(self.commit("maint", "Merge pull request #7"), parents=2, own=[self.commit("me", "fix")]), "me", "o/r")
         self.assertEqual(rows[0]["credit"], "author")
+
+
+class Client(unittest.TestCase):
+    def request(self, token="t0"):
+        seen = []
+        def opener(req, timeout):
+            seen.append(req)
+            raise RuntimeError("stop")
+        gh = GitHub(token, opener)
+        with self.assertRaises(RuntimeError):
+            gh.get("/x")
+        return seen[0]
+
+    def test_the_token_is_never_carried_to_another_host(self):
+        req = self.request()
+        handler = urllib.request.HTTPRedirectHandler()
+        self.assertFalse(handler.redirect_request(req, None, 302, "", {}, "https://example.invalid/").has_header("Authorization"))
+        from prdrift.github import KeepTokenOnGitHub
+        ours = KeepTokenOnGitHub()
+        self.assertFalse(ours.redirect_request(req, None, 302, "", {}, "https://example.invalid/").has_header("Authorization"))
+        self.assertTrue(ours.redirect_request(req, None, 301, "", {}, "https://api.github.com/repositories/1").has_header("Authorization"))
+
+    def test_a_list_cut_short_is_noted(self):
+        gh = GitHub("")
+        gh.get = lambda path, p: [0] * 100
+        self.assertEqual(len(gh.pages("/long")), 1000)
+        self.assertEqual(gh.incomplete, ["/long (read 1000)"])
+        gh.incomplete = []
+        gh.get = lambda path, p: [0] * (100 if p["page"] < 3 else 50)
+        self.assertEqual(len(gh.pages("/commits", cap=250)), 250)
+        self.assertEqual(gh.incomplete, ["/commits (read 250)"])
+        gh.incomplete = []
+        gh.get = lambda path, p: [0] * 7
+        gh.pages("/short")
+        self.assertEqual(gh.incomplete, [])
 
 
 if __name__ == "__main__":

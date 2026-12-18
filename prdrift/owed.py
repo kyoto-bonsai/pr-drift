@@ -1,24 +1,33 @@
 """Replies owed: open issues and pull requests where someone else spoke last.
 
 For each open item you opened (and, with --commented, each one you commented on),
-it reads the comments, the reviews and the review comments, leaves out bots and
-reviews that say nothing (a bare approval asks nothing of you), and lists the
-items where a person other than you has written since you last did.
+it reads the comments, the reviews and the review comments, leaves out bots, and
+lists the open items where a person other than you has written since you last did.
 """
 from .github import is_bot
 
 
 def events(gh, repo, number, is_pr):
-    """(time, login, kind) for every human comment, review and review comment, oldest first."""
+    """(time, login, kind) for each thing a person wrote, oldest first.
+
+    Comments and inline review comments count one each. A review counts when it
+    has words of its own, or when it asks for changes and has no inline comments
+    (a bare change request still asks something of you). The empty wrapper of a
+    review whose inline comments are counted is not counted again, and a bare
+    approval asks nothing, so neither counts."""
     ev = [(c["created_at"], c["user"]["login"], "comment")
           for c in gh.pages("/repos/%s/issues/%d/comments" % (repo, number)) if not is_bot(c.get("user"))]
     if is_pr:
-        ev += [(r["submitted_at"], r["user"]["login"], "review " + r["state"].lower())
-               for r in gh.pages("/repos/%s/pulls/%d/reviews" % (repo, number))
-               if r.get("submitted_at") and not is_bot(r.get("user"))
-               and (r["state"] == "CHANGES_REQUESTED" or (r.get("body") or "").strip())]  # a bare approval asks nothing
-        ev += [(c["created_at"], c["user"]["login"], "review comment")
-               for c in gh.pages("/repos/%s/pulls/%d/comments" % (repo, number)) if not is_bot(c.get("user"))]
+        inline = [c for c in gh.pages("/repos/%s/pulls/%d/comments" % (repo, number)) if not is_bot(c.get("user"))]
+        has_inline = {c["pull_request_review_id"] for c in inline if c.get("pull_request_review_id")}
+        for r in gh.pages("/repos/%s/pulls/%d/reviews" % (repo, number)):
+            if not r.get("submitted_at") or is_bot(r.get("user")):
+                continue
+            words = (r.get("body") or "").strip()
+            bare_change_request = r["state"] == "CHANGES_REQUESTED" and r.get("id") not in has_inline
+            if words or bare_change_request:
+                ev.append((r["submitted_at"], r["user"]["login"], "review " + r["state"].lower()))
+        ev += [(c["created_at"], c["user"]["login"], "review comment") for c in inline]
     return sorted(ev)
 
 

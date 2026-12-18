@@ -4,10 +4,18 @@ For each merged pull request you opened, it reads the commit the merge left on
 the base branch. A squash or rebase commit credits you if you are its author or
 a Co-authored-by line names you. A merge commit keeps your own commits, so it
 reads those. It then checks that the commit is in the base branch.
+
+A Co-authored-by line names you if its name is your login or your profile name,
+or if its address is your GitHub no-reply address (ID+LOGIN@ or LOGIN@
+users.noreply.github.com). An address at any other domain is never matched by
+its local part: me@example.org is not GitHub's user "me".
 """
 import re
 
 TRAILER = re.compile(r"(?im)^co-authored-by:\s*(.+?)\s*<([^>]+)>\s*$")
+NOREPLY = "@users.noreply.github.com"
+# The pull request commits endpoint returns at most this many commits.
+PR_COMMITS_CAP = 250
 
 
 def names_for(gh, user):
@@ -23,9 +31,13 @@ def credited_in(commit, user, names, uid):
     if ((commit.get("author") or {}).get("login") or "").lower() == user.lower():
         return "author"
     for name, email in TRAILER.findall(commit["commit"]["message"]):
-        e = email.lower()
-        if name.lower() in names or e.split("@")[0].split("+")[-1] == user.lower() or (uid and e.startswith("%d+" % uid)):
+        if name.strip().lower() in names:
             return "co-author"
+        e = email.strip().lower()
+        if e.endswith(NOREPLY):
+            local = e[:-len(NOREPLY)]
+            if local.split("+", 1)[-1] == user.lower() or (uid and local.startswith("%d+" % uid)):
+                return "co-author"
     return None
 
 
@@ -48,7 +60,7 @@ def scan(gh, user, repo, since=None):
             rows.append(row); continue
         c = gh.get("/repos/%s/commits/%s" % (repo, sha))
         if len(c.get("parents", [])) > 1:
-            own = gh.pages("/repos/%s/pulls/%d/commits" % (repo, it["number"]))
+            own = gh.pages("/repos/%s/pulls/%d/commits" % (repo, it["number"]), cap=PR_COMMITS_CAP)
             who = [credited_in(x, user, names, uid) for x in own]
             row["credit"] = "author" if "author" in who else ("co-author" if "co-author" in who else "none")
             row["note"] = "merge commit; read your %d commit%s" % (len(own), "" if len(own) == 1 else "s")

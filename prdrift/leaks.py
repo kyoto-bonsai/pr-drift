@@ -7,15 +7,28 @@ which this tool reads and never ships:
 """
 import json, re
 
+# A name that holds one of these words, alone or inside a longer name such as
+# client_secret, GITHUB_TOKEN or db.password. A bare "key" is not one of them:
+# it names too many things that are not secrets.
+SECRET_NAME = (r"(?<![A-Za-z0-9])[A-Za-z0-9_.-]*?"
+               r"(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|password|passwd|pwd|token)[A-Za-z0-9_-]*")
+# The value: in quotes, 8 or more characters with no space and not a reference
+# such as ${X} or <X>; without quotes, 16 or more letters, digits and / + _ - =.
+SECRET_VALUE = r"(?:\"(?![$<{%])[^\"\s]{8,}\"|'(?![$<{%])[^'\s]{8,}'|[A-Za-z0-9/+_=-]{16,})"
+
 GENERIC = [
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{40,}\b")),
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("secret_assignment", re.compile(r"(?i)\b(?:api[_-]?key|secret|password|passwd|pwd|token)\b\s*[:=]\s*"
-                                     r"(?:\"(?![$<{%])[^\"\s]{8,}\"|'(?![$<{%])[^'\s]{8,}'|[A-Za-z0-9/+_\-]{16,})")),
+    ("json_web_token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("secret_assignment", re.compile(r"(?i)" + SECRET_NAME + r"[\"']?\s*(?::=|=>|[:=])\s*" + SECRET_VALUE)),
     ("home_path", re.compile(r"(?:/Users|/home)/[A-Za-z0-9._-]+/")),
     ("windows_home_path", re.compile(r"\b[A-Za-z]:\\Users\\[^\\\s]+\\")),
-    ("private_ipv4", re.compile(r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b")),
+    # 10/8, 172.16/12, 192.168/16, and 100.64/10 (shared address space, which some private networks use).
+    ("private_ipv4", re.compile(r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])"
+                                r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}\b")),
+    # fc00::/7, the unique local range (fd.. in practice).
+    ("private_ipv6", re.compile(r"(?i)(?<![0-9a-f:])f[cd][0-9a-f]{2}(?::[0-9a-f]{0,4}){2,7}(?![0-9a-f:])")),
     ("email_address", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
 ]
 ALLOWED_EMAIL = re.compile(r"(?i)@(?:users\.noreply\.github\.com|example\.(?:com|org|net|invalid))$|^noreply@")
@@ -33,6 +46,10 @@ def load_config(path):
         raise ValueError("--config %s is not valid JSON (%s)" % (path, e))
     if not isinstance(cfg, dict):
         raise ValueError('--config %s must be a JSON object with "literals" and "regexes" lists' % path)
+    for field in ("literals", "regexes"):
+        v = cfg.get(field, [])
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            raise ValueError('--config %s: "%s" must be a list of strings' % (path, field))
     pats = [("private_word", re.compile(re.escape(w), re.I)) for w in cfg.get("literals", []) if w]
     for r in cfg.get("regexes", []):
         if not r:

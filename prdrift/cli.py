@@ -8,7 +8,8 @@
   python3 -m prdrift credit --user LOGIN --repo OWNER/NAME [--since 2026-01-01]
 
 owed, checks and credit read GitHub's API; set GITHUB_TOKEN for a higher rate limit.
-Exit status: 0 nothing to look at, 1 something to look at, 2 the tool could not run.
+Exit status: 0 nothing to look at, 1 something to look at (including a list GitHub
+cut short), 2 the tool could not run, with one sentence on standard error.
 """
 import argparse, json, os, subprocess, sys, urllib.error
 from . import checks, credit, drift, leaks, owed
@@ -34,14 +35,17 @@ def cmd_drift(a):
         repo = drift.fetch_pull_requests(a.cache, a.repo, a.pr, a.base, a.since)
         for n in sorted(a.pr):
             rows.append(("#%d" % n, drift.scan(repo, "refs/pr/%d" % n, "refs/remotes/origin/%s" % a.base, a.max_symbols)))
+    for k, r in rows:
+        if drift.flag(r) == "error":
+            sys.stderr.write("pr-drift: %s: %s\n" % (k, r["error"]))
     if a.json:
         json.dump([{"pr": k, "flag": drift.flag(r), **r} for k, r in rows], sys.stdout, indent=2)
         sys.stdout.write("\n")
     else:
         for k, r in rows:
+            if drift.flag(r) == "error":
+                continue
             f = drift.flag(r)
-            if f == "error":
-                print("%-8s error  %s" % (k, r["error"])); continue
             print("%-8s %-5s base is %d commits ahead; %d same-function edits; %d new references in code, %d in tests"
                   % (k, f, r["base_ahead"], len(r["same_function_edits"]), len(r["new_refs_code"]), len(r["new_refs_tests"])))
             for x in r["same_function_edits"]:
@@ -149,7 +153,11 @@ def main(argv=None):
         if a.cmd == "leaks":
             return cmd_leaks(a)
         if a.cmd in ("owed", "checks", "credit"):
-            return {"owed": cmd_owed, "checks": cmd_checks, "credit": cmd_credit}[a.cmd](a, GitHub())
+            gh = GitHub()
+            rc = {"owed": cmd_owed, "checks": cmd_checks, "credit": cmd_credit}[a.cmd](a, gh)
+            for what in gh.incomplete:
+                sys.stderr.write("pr-drift: GitHub had more than was read, so this may be incomplete: %s\n" % what)
+            return max(rc, 1) if gh.incomplete else rc
     except UsageError as e:
         sys.stderr.write("pr-drift: %s\n" % e)
         return 2
@@ -158,7 +166,11 @@ def main(argv=None):
                          "; set GITHUB_TOKEN or wait for the hourly limit" if e.code in (403, 429) else ""))
         return 2
     except (RuntimeError, OSError, urllib.error.URLError, subprocess.TimeoutExpired, ValueError) as e:
-        sys.stderr.write("pr-drift: %s\n" % str(e).strip().splitlines()[-1][:300])
+        sys.stderr.write("pr-drift: %s\n" % (str(e).strip().splitlines() or [type(e).__name__])[-1][:300])
+        return 2
+    except Exception as e:  # anything else is a fault in this tool, still status 2, never 1
+        sys.stderr.write("pr-drift: unexpected %s (%s); this is a fault in pr-drift, please report it\n"
+                         % (type(e).__name__, str(e)[:200]))
         return 2
     ap.print_help()
     return 2

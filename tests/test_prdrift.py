@@ -78,6 +78,13 @@ class Drift(unittest.TestCase):
         r = drift.scan(self.repo, "island", "main")
         self.assertEqual(drift.flag(r), "error")
 
+    def test_a_missing_branch_is_said_on_standard_error(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["drift", "--local", self.repo, "--head", "missing"])
+        self.assertEqual((rc, out.getvalue()), (2, ""))
+        self.assertIn("no branch or commit named missing", err.getvalue())
+
     def test_command_line_exit_status_and_json(self):
         self.commit_on_main("restore.go", RESTORE, "restore reads PathToURL")
         buf = io.StringIO()
