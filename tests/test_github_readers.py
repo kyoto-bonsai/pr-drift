@@ -117,6 +117,25 @@ class Checks(unittest.TestCase):
         runs[0]["conclusion"] = "success"
         self.assertEqual(checks.verdict(checks.scan(self.gh(runs, required=(), rules=[rule]), "o/r", 5)), "green")
 
+    def test_a_failing_run_from_an_app_the_requirement_does_not_name_is_listed_apart(self):
+        rule = {"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": "build", "integration_id": 17}]}}
+        runs = [dict(self.run_("build"), app={"id": 17}), dict(self.run_("build", conclusion="failure"), app={"id": 99}),
+                self.run_("nightly", conclusion="failure")]
+        r = checks.scan(self.gh(runs, required=(), rules=[rule]), "o/r", 5)
+        self.assertEqual((checks.verdict(r), r["failing_not_required"]), ("green", ["build (app 99)", "nightly"]))
+
+    def test_runs_that_start_at_the_same_second_do_not_depend_on_their_order(self):
+        rule = {"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": "build", "integration_id": 17}]}}
+        ok = dict(self.run_("build"), app={"id": 17}, id=1)
+        failed = dict(ok, id=2, conclusion="failure")
+        for runs in ([ok, failed], [failed, ok]):
+            self.assertEqual(checks.verdict(checks.scan(self.gh(runs, required=(), rules=[rule]), "o/r", 5)), "red")
+        later = dict(ok, id=3, started_at="2026-01-02T00:00:00Z")
+        for runs in ([ok, failed, later], [later, failed, ok]):
+            self.assertEqual(checks.verdict(checks.scan(self.gh(runs, required=(), rules=[rule]), "o/r", 5)), "green")
+
     def test_a_requirement_with_no_app_reads_every_app(self):
         runs = [dict(self.run_("build", conclusion="failure"), app={"id": 17}),
                 dict(self.run_("build", t="2026-01-02T00:00:00Z"), app={"id": 99}), self.run_("lint")]
@@ -177,7 +196,7 @@ class Credit(unittest.TestCase):
             c = {"commit": {"message": "Co-authored-by: Other <%s@users.noreply.github.com>" % local}}
             return credit.credited_in(c, "me", {"me"}, 42)
         self.assertEqual([who(x) for x in ("42+me", "42+old-login", "me")], ["co-author"] * 3)
-        self.assertEqual([who(x) for x in ("99+me", "other+me", "me+42", "other")], [None] * 4)
+        self.assertEqual([who(x) for x in ("99+me", "other+me", "me+42", "other", "42+", "42+a+b")], [None] * 6)
 
     def test_landed_without_your_name(self):
         rows = credit.scan(self.gh(self.commit("maint", "fix, thanks to a report")), "me", "o/r")

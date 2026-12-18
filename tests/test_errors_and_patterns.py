@@ -70,6 +70,16 @@ class SecretPattern(unittest.TestCase):
     def test_an_unquoted_value_is_read_up_to_its_first_other_character(self):
         self.assertEqual(self.kinds("token=abcdefgh.ijklmnop"), [])
         self.assertEqual(self.kinds("token=abcdefghijklmnop.more"), ["secret_assignment"])
+        # ":=" is one sign: the "=" is never counted into the value
+        self.assertEqual(self.kinds("token:=abcdefghijklmno"), [])
+        self.assertEqual(self.kinds("token:=abcdefghijklmnop"), ["secret_assignment"])
+
+    def test_forms_a_review_found_missing(self):
+        self.assertEqual(self.kinds('{"client.secret.value":"abcdefgh"}'), ["secret_assignment"])
+        self.assertEqual(self.kinds("fd00:1:2:3:4:5:192.0.2.1"), ["private_ipv6"])
+        self.assertEqual(self.kinds("the peer is fd12:3456:789a::1."), ["private_ipv6"])
+        # known and left: a quoted value ends at the next quote, even one after a backslash
+        self.assertEqual(self.kinds('{"password":"abc\\"defgh"}'), [])
 
     def test_each_built_in_pattern_the_readme_lists(self):
         cases = {
@@ -166,6 +176,21 @@ class WordListAndRepositoryErrors(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("GITHUB_TOKEN holds a character no GitHub token has", err)
         self.assertNotIn("dummy", err)
+
+    def test_the_token_is_taken_out_of_argument_errors_and_before_a_line_is_cut(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "dummy-value"}), \
+             redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as c:
+            cli.main(["checks", "--repo", "o/r", "--pr", "dummy-value"])
+        self.assertEqual(c.exception.code, 2)
+        self.assertIn("invalid int value: '[hidden]'", err.getvalue())
+        self.assertNotIn("dummy", err.getvalue())
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "dummy-value"}), \
+             mock.patch("http.client.HTTPSConnection.connect", side_effect=RuntimeError("x" * 295 + "dummy-value")):
+            rc, _, err = run(["checks", "--repo", "o/r", "--pr", "5"])
+        self.assertEqual(rc, 2)
+        self.assertNotIn("dummy", err)
+        self.assertNotIn("dumm", err[-12:])
 
     def test_a_negative_cap_and_a_missing_command_are_usage_errors(self):
         out, err = io.StringIO(), io.StringIO()

@@ -2,7 +2,7 @@
 
 The drift tests build a small git repository in a temporary folder. No network.
 """
-import contextlib, io, json, os, shutil, subprocess, sys, tempfile, unittest
+import contextlib, io, json, os, shutil, stat, subprocess, sys, tempfile, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -19,6 +19,15 @@ def git(repo, *args):
                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
     return subprocess.run(["git"] + list(args), cwd=repo, check=True, env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True).stdout
+
+
+def remove(path):
+    """Delete a folder that holds a git repository. Git's object files are read-only, and
+    Windows refuses to delete a read-only file, so each is made writable first."""
+    for folder, _, names in os.walk(path):
+        for n in names:
+            os.chmod(os.path.join(folder, n), stat.S_IREAD | stat.S_IWRITE)
+    shutil.rmtree(path)
 
 
 def write(repo, name, text):
@@ -38,7 +47,7 @@ class Drift(unittest.TestCase):
         git(self.repo, "checkout", "-q", "main")
 
     def tearDown(self):
-        shutil.rmtree(self.repo)
+        remove(self.repo)
 
     def commit_on_main(self, name, text, msg):
         write(self.repo, name, text); git(self.repo, "add", "."); git(self.repo, "commit", "-q", "-m", msg)
@@ -72,6 +81,29 @@ class Drift(unittest.TestCase):
     def test_quiet_when_base_changes_something_else(self):
         self.commit_on_main("other.go", OTHER.replace("return 1", "return 2"), "unrelated")
         self.assertEqual(drift.flag(drift.scan(self.repo, "pr", "main")), "quiet")
+
+    def test_a_pull_request_with_no_go_source_is_unread_not_quiet(self):
+        git(self.repo, "checkout", "-q", "-b", "docs")
+        write(self.repo, "store.py", "def path_to_url(p, absolute=True):\n    return p\n")
+        git(self.repo, "add", "."); git(self.repo, "commit", "-q", "-m", "python only")
+        git(self.repo, "checkout", "-q", "main")
+        self.commit_on_main("restore.py", "from store import path_to_url\n", "the base adds a caller")
+        r = drift.scan(self.repo, "docs", "main")
+        self.assertEqual((drift.flag(r), r["code_files"]), ("unread", []))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli.main(["drift", "--local", self.repo, "--head", "docs"])
+        self.assertEqual(rc, 1)
+        self.assertIn("unread changes no Go file outside tests (1 file changed)", out.getvalue())
+        # a branch that changes nothing at all has nothing to read, and is quiet
+        self.assertEqual(drift.flag(drift.scan(self.repo, "main", "main")), "quiet")
+
+    def test_one_commit_and_one_reference_are_written_in_the_singular(self):
+        self.commit_on_main("restore.go", RESTORE, "restore reads PathToURL")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main(["drift", "--local", self.repo, "--head", "pr"])
+        self.assertIn("base is 1 commit ahead; 0 same-function edits; 1 new reference in code, 0 in tests", out.getvalue())
 
     def test_no_common_history_is_an_error_not_a_pass(self):
         git(self.repo, "checkout", "-q", "--orphan", "island"); git(self.repo, "commit", "-q", "-m", "island")
@@ -128,7 +160,7 @@ class Leaks(unittest.TestCase):
             self.assertEqual(self.kinds("for quiet ledger, see TICKET-42", extra), ["private_pattern", "private_word"])
             self.assertEqual(self.kinds("for quiet ledger, see TICKET-42"), [])
         finally:
-            shutil.rmtree(d)
+            remove(d)
 
 
 if __name__ == "__main__":

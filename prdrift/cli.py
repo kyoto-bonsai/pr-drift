@@ -24,7 +24,7 @@ class UsageError(Exception):
 
 def redact(msg):
     """Take the token out of any message, whatever printed it: the value in GITHUB_TOKEN,
-    with and without spaces around it, and anything after the word Bearer. A value
+    with and without spaces around it, and the word that follows Bearer. A value
     shorter than GitHub.TOKEN_MIN is refused before use, so it is left in place."""
     raw = os.environ.get("GITHUB_TOKEN", "")
     for v in sorted({raw, raw.strip()}, key=len, reverse=True):
@@ -33,9 +33,23 @@ def redact(msg):
     return re.sub(r"(?i)\bbearer\s+\S+", "Bearer [hidden]", msg)
 
 
-def say(msg):
-    """One line on standard error, with the token taken out."""
-    sys.stderr.write("pr-drift: %s\n" % redact(msg))
+def say(msg, limit=None):
+    """One line on standard error, with the token taken out first and the line cut after."""
+    msg = redact(msg)
+    sys.stderr.write("pr-drift: %s\n" % (msg[:limit] if limit else msg))
+
+
+class Parser(argparse.ArgumentParser):
+    """argparse, with the token taken out of everything it prints: usage, help and errors
+    (an error repeats the argument it refused, which could be a token typed by mistake)."""
+
+    def _print_message(self, message, file=None):
+        if message:
+            (file or sys.stderr).write(redact(message))
+
+
+def plural(n, one, many=None):
+    return "%d %s" % (n, one if n == 1 else (many or one + "s"))
 
 
 def count(text):
@@ -69,16 +83,21 @@ def cmd_drift(a):
             if drift.flag(r) == "error":
                 continue
             f = drift.flag(r)
-            print("%-8s %-5s base is %d commits ahead; %d same-function edits; %d new references in code, %d in tests"
-                  % (k, f, r["base_ahead"], len(r["same_function_edits"]), len(r["new_refs_code"]), len(r["new_refs_tests"])))
+            if f == "unread":
+                print("%-8s %-5s changes no Go file outside tests (%s changed); drift reads Go only, so it cannot tell"
+                      % (k, f, plural(len(r["files"]), "file")))
+                continue
+            print("%-8s %-5s base is %s ahead; %s; %s in code, %d in tests"
+                  % (k, f, plural(r["base_ahead"], "commit"), plural(len(r["same_function_edits"]), "same-function edit"),
+                     plural(len(r["new_refs_code"]), "new reference"), len(r["new_refs_tests"])))
             for x in r["same_function_edits"]:
                 print("           the base also changed  %s" % x)
             for x in r["new_refs_code"][:25]:
                 print("           the base now calls     %s  at %s:%d  | %s" % (x["symbol"], x["file"], x["line"], x["text"]))
             if r["symbols_not_searched"]:
-                print("           %d changed functions were not searched (raise --max-symbols)" % r["symbols_not_searched"])
+                print("           %s not searched (raise --max-symbols)" % plural(r["symbols_not_searched"], "changed function was", "changed functions were"))
     flags = [drift.flag(r) for _, r in rows]
-    return 2 if "error" in flags else 1 if "READ" in flags else 0
+    return 2 if "error" in flags else 1 if "READ" in flags or "unread" in flags else 0
 
 
 def cmd_leaks(a):
@@ -147,7 +166,7 @@ def cmd_credit(a, gh):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="pr-drift", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = Parser(prog="pr-drift", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd")
     d = sub.add_parser("drift", help="has the base branch changed what this pull request means?")
     d.add_argument("--repo", help="a public GitHub repository, OWNER/NAME")
@@ -191,10 +210,10 @@ def main(argv=None):
             "; set GITHUB_TOKEN or wait for the hourly limit" if e.code in (403, 429) else ""))
         return 2
     except (RuntimeError, OSError, urllib.error.URLError, subprocess.TimeoutExpired, ValueError) as e:
-        say((str(e).strip().splitlines() or [type(e).__name__])[-1][:300])
+        say((str(e).strip().splitlines() or [type(e).__name__])[-1], limit=300)
         return 2
     except Exception as e:  # anything else is a fault in this tool, still status 2, never 1
-        say("unexpected %s (%s); this is a fault in pr-drift, please report it" % (type(e).__name__, str(e)[:200]))
+        say("unexpected %s; this is a fault in pr-drift, please report it (%s)" % (type(e).__name__, str(e)), limit=300)
         return 2
     ap.print_usage(sys.stderr)
     say("name a command: drift, leaks, owed, checks or credit")

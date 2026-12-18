@@ -4,7 +4,7 @@ Five small readers for someone who keeps pull requests open on other people's pr
 
 | Command | Question it answers | Reads |
 |---|---|---|
-| `drift` | Has the base branch changed what my pull request means? | git |
+| `drift` | Has the base branch changed what my pull request means? (Go source only, for now) | git |
 | `leaks` | Does this text hold something that should not be sent? | the text you give it |
 | `owed` | Where did someone else speak last on my open issues and pull requests? | GitHub's API |
 | `checks` | Which checks does the base branch require, and where does my pull request stand on each? | GitHub's API |
@@ -14,7 +14,7 @@ Five small readers for someone who keeps pull requests open on other people's pr
 
 Git warns you only when it cannot combine the changes on the two sides. It stays silent when the base branch has added a new caller of a function your pull request rewrites, in a file your pull request does not touch: there is nothing for it to combine. The pull request still merges, the checks may still pass, and the behaviour is wrong.
 
-`drift` looks for exactly that, using git alone. No model is involved.
+`drift` looks for exactly that, using git alone. No model is involved. It reads Go source only: a pull request that changes no Go file outside tests is flagged `unread`, never `quiet`.
 
 ```
 python3 -m prdrift drift --repo OWNER/NAME --pr 123 [--pr 456]
@@ -27,18 +27,19 @@ python3 -m prdrift drift --local path/to/clone --head my-branch
 
 `--max-symbols` sets how many changed functions are searched (30 by default, 0 or more; see Limits for the names it never searches), and `--json` prints the full result as JSON.
 
-For each pull request it prints one of three flags:
+For each pull request it prints one of four flags:
 
 | Flag | Meaning |
 |---|---|
 | `READ` | The base branch changed a function your pull request changes, in the same file, or added a reference to one outside test files |
 | `look` | The base branch changed a Go file your pull request changes (test files aside), or added a reference in a test file |
 | `quiet` | Neither |
+| `unread` | The pull request changes files, but no Go file outside tests, so `drift` cannot tell |
 
 Sample output:
 
 ```
-#412     READ  base is 37 commits ahead; 0 same-function edits; 1 new references in code, 0 in tests
+#412     READ  base is 37 commits ahead; 0 same-function edits; 1 new reference in code, 0 in tests
            the base now calls     PathToURL  at store/restore.go:4  | return PathToURL(p)
 ```
 
@@ -51,20 +52,26 @@ python3 -m prdrift leaks --config my-private-words.json patch.diff description.m
 git diff main | python3 -m prdrift leaks -
 ```
 
-The built-in patterns are below. Each reads one line at a time, and each can miss a secret written another way; the exact expressions are in `prdrift/leaks.py`.
+It is a last look at one piece of text before you send it: a patch, a description, a comment. It is not a secret scanner for a repository or its history; for that, use a tool built for it, such as gitleaks or TruffleHog.
 
-- The opening line of a private key block, `-----BEGIN ... PRIVATE KEY-----`, in capitals.
-- A GitHub token: `ghp_`, `gho_`, `ghu_`, `ghs_` or `ghr_` and 30 or more letters and digits, or `github_pat_` and 40 or more letters, digits and `_`. An AWS access key id: `AKIA` or `ASIA` and 16 capitals and digits. A JSON web token: three parts joined by dots, the first two starting `eyJ` and 11 characters or more, the third 8 or more.
-- A value given to a secret's name. The name holds `api_key`, `access_key` or `private_key` (with `_`, `-` or nothing between the two words, never a space), or `secret`, `password`, `passwd`, `pwd` or `token`, alone or inside a longer name such as `client_secret` or `GITHUB_TOKEN`, also as a quoted JSON key. It is followed by `=`, `:`, `:=` or `=>`. A quoted value is caught when it is 8 characters or more with no whitespace in it, unless it starts with `$`, `<`, `{` or `%`, which marks a placeholder such as `${TOKEN}` or `<your key>`. An unquoted value is read up to the first character that is not a letter, a digit or one of `/ + _ - =`, and is caught when that part is 16 characters or more. A bare `key` is never a secret's name.
-- A home folder: `/Users/NAME/` or `/home/NAME/`, where NAME is letters, digits, `.`, `_` and `-`; or `C:\Users\NAME\` with any drive letter and in any letter case, where NAME may hold spaces.
-- A private network address: an IPv4 address in `10/8`, `172.16/12`, `192.168/16` or `100.64/10` (shared address space, which some private networks use), or an IPv6 address in `fc00::/7` that Python's `ipaddress` module can read.
-- An email address, except an address at `users.noreply.github.com`, `example.com`, `example.org`, `example.net` or `example.invalid`, and `noreply@` or `no-reply@` at any domain.
-
-Your own words, such as host names or client names, go in a file that you keep and this tool never ships:
+What sets it apart is your own list. Your own words, such as host names or client names, go in a file that you keep and this tool never ships:
 
 ```
 {"literals": ["internal-hostname", "Client Name"], "regexes": ["TICKET-[0-9]+"]}
 ```
+
+It also tries a few built-in patterns, one line at a time:
+
+| Kind | What it looks for |
+|---|---|
+| `private_key` | The line that opens a private key block |
+| `github_token`, `aws_access_key`, `json_web_token` | The usual shapes of those three |
+| `secret_assignment` | A value given to a name that holds `secret`, `password`, `passwd`, `pwd`, `token`, `api_key`, `access_key` or `private_key` |
+| `home_path`, `windows_home_path` | A home folder on macOS, Linux or Windows, which gives away a user name |
+| `private_ipv4`, `private_ipv6` | An address in the private ranges |
+| `email_address` | An email address, apart from no-reply and `example` addresses |
+
+These are patterns, not a parser. Each can miss a secret written another way, and each can flag something harmless. The expressions are in `prdrift/leaks.py`, and the tests show forms each one catches and forms it leaves.
 
 Hits are printed masked: a long hit shows its first and last two characters, a short one only its first. Without `--config`, the summary line says that only the built-in patterns were tried.
 
@@ -88,9 +95,9 @@ OWNER/NAME#412    pull request 2 since you; last: a-maintainer (review changes_r
 python3 -m prdrift checks --repo OWNER/NAME --pr 412 [--pr 415]
 ```
 
-The required checks come from the two places GitHub keeps them: classic branch protection (the branch endpoint) and rulesets (the branch rules endpoint). A requirement is a name, and sometimes the GitHub App it must come from. Each is matched to the check runs and the commit status of that name on the pull request's head commit, and every result it is matched to must pass. A requirement that names an app reads only that app's newest check run; one that names no app reads the newest check run of each app that sent one, so it may say `red` where GitHub would let the merge through. A name reported both as a check run and as a commit status must pass both ways, as GitHub requires. A check that was skipped or neutral counts as passed, as GitHub counts it.
+The required checks come from the two places GitHub keeps them: classic branch protection (the branch endpoint) and rulesets (the branch rules endpoint). A requirement is a name, and sometimes the GitHub App it must come from. Each is matched to the check runs and the commit status of that name on the pull request's head commit, and every result it is matched to must pass. A requirement that names an app reads only that app's newest check run; one that names no app reads the newest check run of each app that sent one, so it may say `red` where GitHub would let the merge through. Newest is by start time; when several runs from one app share it, the worst of them counts. A name reported both as a check run and as a commit status must pass both ways, as GitHub requires. A check that was skipped or neutral counts as passed, as GitHub counts it.
 
-The verdict is `green` (every required check this reader can see has passed), `red`, `waiting` (a required check has not finished, or has not reported) or `unknown` (the branch lists no required checks this reader can see, or a requirement that names an app passed only as a commit status, which does not say which app sent it). Failing checks that are not required are listed apart: the required-checks rule does not stop a merge for them, but a reviewer may still ask about them:
+The verdict is `green` (every required check this reader can see has passed), `red`, `waiting` (a required check has not finished, or has not reported) or `unknown` (the branch lists no required checks this reader can see, or a requirement that names an app passed only as a commit status, which does not say which app sent it). Failing results that no requirement reads are listed apart, by name, or as `NAME (app ID)` for a run of a required name from an app its requirement does not name. The required-checks rule does not stop a merge for them, but a reviewer may still ask about them:
 
 ```
 #412    red     head 9f8e7d6c5b on main; 8 required
@@ -104,7 +111,7 @@ The verdict is `green` (every required check this reader can see has passed), `r
 python3 -m prdrift credit --user YOUR-LOGIN --repo OWNER/NAME [--since 2026-01-01]
 ```
 
-For each merged pull request you opened, it reads the commit the merge left on the base branch. A squash or rebase commit credits you if you are its author or a `Co-authored-by:` line names you: its name is your login or your profile name, or its address is your GitHub no-reply address. That is `ID+LOGIN@users.noreply.github.com` when ID is your account's number, whatever the login after the `+` (so an address from before you renamed your account still counts), or the older `LOGIN@users.noreply.github.com` when LOGIN is your login. No other address counts, at any domain. Someone else with the same profile name would be credited too. A merge commit keeps your own commits, so it reads those. It then checks that the commit is in the base branch.
+For each merged pull request you opened, it reads the commit the merge left on the base branch. A squash or rebase commit credits you if you are its author or a `Co-authored-by:` line names you: its name is your login or your profile name, or its address is your GitHub no-reply address. That is `ID+LOGIN@users.noreply.github.com` when ID is your account's number, whatever login follows the `+` (so an address from before you renamed your account still counts), or the older `LOGIN@users.noreply.github.com` when LOGIN is your login. No other address counts, at any domain. Someone else with the same profile name would be credited too. A merge commit keeps your own commits, so it reads those. It then checks that the commit is in the base branch.
 
 ```
 #398    author    1a2b3c4d5e  merged 2026-11-29 by a-maintainer; squash or rebase commit by YOUR-LOGIN
@@ -114,7 +121,7 @@ For each merged pull request you opened, it reads the commit the merge left on t
 
 ## Install
 
-Python 3.9 or later and git. Nothing else.
+Python 3.9 or later and git. Nothing else. The tests pass on Python 3.9, 3.12, 3.13 and 3.14 on macOS and on Python 3.12 on Linux; it has not been run on Windows.
 
 ```
 git clone https://github.com/kyoto-bonsai/pr-drift.git
@@ -125,26 +132,26 @@ python3 -m prdrift --help
 Run the commands above from that folder.
 
 ```
-python3 -m unittest discover -s tests      # 57 tests, no network
+python3 -m unittest discover -s tests      # 63 tests, no network
 ```
 
-`owed`, `checks` and `credit` read GitHub's REST API. Without a token GitHub allows 60 requests an hour, which `owed` can use up on a busy repository. Set `GITHUB_TOKEN` to a token that can read public repositories. It is sent only to `api.github.com`, never on a redirect to another host. Spaces and line breaks around it are removed; a token shorter than 8 characters, or with any character other than letters, digits, `_`, `.` and `-`, is refused before any request is made, and the refusal does not show it. A token that is accepted is taken out of every message on standard error, as is anything after the word `Bearer`.
+`owed`, `checks` and `credit` read GitHub's REST API. Without a token GitHub allows 60 requests an hour, which `owed` can use up on a busy repository. Set `GITHUB_TOKEN` to a token that can read public repositories. It is sent only to `api.github.com`, never on a redirect to another host. Spaces and line breaks around it are removed; a value that cannot be a GitHub token (shorter than 8 characters, or holding anything but letters, digits, `_`, `.` and `-`) is refused before any request is made. Everything this tool writes to standard error, and its usage and help text, has an accepted token's value taken out first.
 
 Every command takes `--json`. Every command exits with one of three statuses, so each can stop a script:
 
 | Status | Meaning |
 |---|---|
 | 0 | Nothing to look at |
-| 1 | Something to look at: a `READ` flag, a hit, a reply owed, a red check, a merge without your name, or a list GitHub cut short (see Limits) |
+| 1 | Something to look at: a `READ` or `unread` flag, a hit, a reply owed, a red check, a merge without your name, or a list GitHub cut short (see Limits) |
 | 2 | The tool could not run; one sentence on standard error says why |
 
 ## Limits
 
-- `drift` reads Go source only. Function names come from the hunk headers git prints for Go files outside test files, and from the functions the pull request adds. Test files count only as places where a new reference can appear.
+- `drift` reads Go source only. Function names come from the hunk headers git prints for Go files outside test files, and from the functions the pull request adds. Test files count only as places where a new reference can appear. On a project in another language every pull request is `unread`.
 - Names shorter than four letters, very common names such as `Get` or `Run`, and names that begin with `Test`, `Benchmark`, `Example` or `Fuzz` are not searched: every hit would be noise.
 - Of the names left, it searches at most 30 per pull request unless you raise `--max-symbols`, and it says how many it left out.
 - A reference is matched by name. A different function with the same name in another package will be flagged too.
-- `leaks` finds patterns. It cannot know that a sentence gives away something private.
+- `leaks` finds patterns and the words on your list. It cannot know that a sentence gives away something private, and no hit does not mean no secret.
 - `--repo` fetches from GitHub over HTTPS and so works on public repositories. For a private one, use `--local`.
 - `owed` lists open items only, and counts what people wrote, not what they asked. A comment that needs no answer is listed too.
 - `owed --commented` on a busy account lists every thread you have spoken on, and makes about three API requests per thread. Use a token, and start with one `--repo`.

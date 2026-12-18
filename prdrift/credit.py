@@ -7,8 +7,9 @@ reads those. It then checks that the commit is in the base branch.
 
 A Co-authored-by line names you if its name is your login or your profile name,
 or if its address is your GitHub no-reply address:
-- ID+ANYTHING@users.noreply.github.com, when ID is your account's number. The
-  number decides, so an address made before you renamed your account still counts;
+- ID+LOGIN@users.noreply.github.com, when ID is your account's number and a
+  login follows the + (any login: the number decides, so an address made before
+  you renamed your account still counts; nothing, or text with another +, is no login);
 - LOGIN@users.noreply.github.com, the older form, when LOGIN is your login.
 Any other address never counts: me@example.org is not GitHub's user "me", and
 99+me@users.noreply.github.com is not "me" unless 99 is "me"'s number.
@@ -38,8 +39,8 @@ def credited_in(commit, user, names, uid):
             return "co-author"
         e = email.strip().lower()
         if e.endswith(NOREPLY):
-            number, plus, _ = e[:-len(NOREPLY)].partition("+")
-            if plus and uid and number == str(uid):
+            number, plus, login = e[:-len(NOREPLY)].partition("+")
+            if plus and uid and number == str(uid) and login and "+" not in login:
                 return "co-author"
             if not plus and number == user.lower():
                 return "co-author"

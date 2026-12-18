@@ -5,8 +5,9 @@ says nothing when the base branch has added a new caller of a function your
 pull request rewrites, in a file the pull request does not touch: there is
 nothing for it to combine. This module looks for that, with git alone and no model.
 
-Go source only, for now: function names are read from diff hunk headers.
-A flag is a place to read, not a verdict.
+Go source only, for now: function names are read from diff hunk headers. A pull
+request that changes files but no Go file outside tests is flagged "unread",
+never "quiet". A flag is a place to read, not a verdict.
 """
 import collections, os, re, subprocess
 
@@ -110,9 +111,12 @@ def scan(repo, head, base_branch, max_symbols=30):
 
 def flag(result):
     """READ: the base changed a function this pull request changes, or added a reference to one.
-    look: the base touched the same files, or added a reference in a test. quiet: neither."""
+    look: the base touched the same files, or added a reference in a test. quiet: neither.
+    unread: the pull request changes files, none of them Go source outside tests."""
     if "error" in result:
         return "error"
+    if result["files"] and not result["code_files"]:
+        return "unread"
     if result["same_function_edits"] or result["new_refs_code"]:
         return "READ"
     if result["base_commits_same_files"] or result["new_refs_tests"]:

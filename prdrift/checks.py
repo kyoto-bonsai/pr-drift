@@ -8,6 +8,8 @@ Each requirement is matched to the check runs and commit statuses of that name
 on the pull request's head commit, and every result it is matched to must pass:
 - a requirement that names an app reads only that app's newest check run;
 - one that names no app reads the newest check run of each app that sent one;
+- "newest" is by start time; when several from one app share the newest start
+  time, the worst of them counts, so the answer does not depend on their order;
 - a commit status of the name is read too, as GitHub requires a name reported
   both ways to pass both ways. A status does not say which app sent it, so when
   a requirement names an app and passes only on a status, it is not confirmed.
@@ -59,11 +61,18 @@ def worst(states):
 def head_results(gh, repo, sha):
     """({name: {app id: (state, url)}} for the newest check run of each name from each app,
     {name: (state, url)} for the commit status of each name)."""
+    newest = {}  # (name, app id) -> (start time, [(state, url)]) for the runs that share the newest start
+    for r in gh.pages("/repos/%s/commits/%s/check-runs" % (repo, sha), key="check_runs"):
+        state = (r["conclusion"] if r["status"] == "completed" else "pending") or "pending"
+        key, at = (r["name"], (r.get("app") or {}).get("id")), r.get("started_at") or ""
+        if key not in newest or at > newest[key][0]:
+            newest[key] = (at, [])
+        if at == newest[key][0]:
+            newest[key][1].append((state, r.get("html_url", "")))
     runs = {}
-    for r in sorted(gh.pages("/repos/%s/commits/%s/check-runs" % (repo, sha), key="check_runs"),
-                    key=lambda r: r.get("started_at") or ""):
-        state = r["conclusion"] if r["status"] == "completed" else "pending"
-        runs.setdefault(r["name"], {})[(r.get("app") or {}).get("id")] = (state or "pending", r.get("html_url", ""))
+    for (name, app), (_, tied) in newest.items():
+        state = worst([st for st, _ in tied])
+        runs.setdefault(name, {})[app] = (state, next(url for st, url in tied if st == state))
     statuses = {}
     # The combined status holds the latest status of each name; it is paged like any list.
     for s in gh.pages("/repos/%s/commits/%s/status" % (repo, sha), key="statuses"):
@@ -100,13 +109,22 @@ def scan(gh, repo, number):
             row["unconfirmed"] = "passed only as a commit status, which does not say which app sent it"
         req.append(row)
     names = {name for name, _ in reqs}
+    any_app = {name for name, app in reqs if app is None}
+    pinned = set(reqs)
     every = {name: [st for st, _ in by_app.values()] for name, by_app in runs.items()}
     for name, (st, _) in statuses.items():
         every.setdefault(name, []).append(st)
+    # A failing result that no requirement reads: a name that is not required, or a run of a
+    # required name from an app that requirement does not name.
+    loose = {n for n, sts in every.items() if n not in names and worst(sts) not in PASS and worst(sts) != "pending"}
+    for name, by_app in runs.items():
+        if name in names and name not in any_app:
+            loose |= {"%s (app %s)" % (name, app if app is not None else "unknown")
+                      for app, (st, _) in by_app.items()
+                      if (name, app) not in pinned and st not in PASS and st != "pending"}
     return {"pr": number, "head": sha[:10], "base": base, "base_protected": protected,
             "required": req, "required_known": bool(reqs),
-            "failing_not_required": sorted(n for n, sts in every.items()
-                                           if n not in names and worst(sts) not in PASS and worst(sts) != "pending"),
+            "failing_not_required": sorted(loose),
             "pending": sorted(n for n, sts in every.items() if "pending" in sts)}
 
 

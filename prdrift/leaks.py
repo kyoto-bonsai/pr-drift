@@ -11,10 +11,12 @@ import ipaddress, json, re
 # client_secret, GITHUB_TOKEN or db.password. A bare "key" is not one of them:
 # it names too many things that are not secrets.
 SECRET_NAME = (r"(?<![A-Za-z0-9])[A-Za-z0-9_.-]*?"
-               r"(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|password|passwd|pwd|token)[A-Za-z0-9_-]*")
+               r"(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|password|passwd|pwd|token)[A-Za-z0-9_.-]*")
 # The value: in quotes, 8 or more characters with no space and not a reference
-# such as ${X} or <X>; without quotes, 16 or more letters, digits and / + _ - =.
-SECRET_VALUE = r"(?:\"(?![$<{%])[^\"\s]{8,}\"|'(?![$<{%])[^'\s]{8,}'|[A-Za-z0-9/+_=-]{16,})"
+# such as ${X} or <X> (the value ends at the next quote of its kind, even one after
+# a backslash); without quotes, 16 or more letters, digits and / + _ - =, the first
+# of them not =, so that ":=" is never read as ":" and a value that starts with "=".
+SECRET_VALUE = r"(?:\"(?![$<{%])[^\"\s]{8,}\"|'(?![$<{%])[^'\s]{8,}'|[A-Za-z0-9/+_-][A-Za-z0-9/+_=-]{15,})"
 
 GENERIC = [
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
@@ -29,9 +31,10 @@ GENERIC = [
     # 10/8, 172.16/12, 192.168/16, and 100.64/10 (shared address space, which some private networks use).
     ("private_ipv4", re.compile(r"\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])"
                                 r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}\b")),
-    # fc00::/7, the unique local range: any run of hex digits and colons that starts fc or fd
-    # and that Python reads as an IPv6 address in that range (checked in scan_text).
-    ("private_ipv6", re.compile(r"(?i)(?<![0-9a-f:])f[cd][0-9a-f]{2}:[0-9a-f:]*")),
+    # fc00::/7, the unique local range: any run of hex digits, colons and dots (an address may
+    # end in a dotted IPv4 part) that starts fc or fd and that Python reads as an IPv6 address
+    # in that range (checked in scan_text).
+    ("private_ipv6", re.compile(r"(?i)(?<![0-9a-f:.])f[cd][0-9a-f]{2}:[0-9a-f:.]*")),
     ("email_address", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
 ]
 # Let through: GitHub's no-reply addresses, noreply@ and no-reply@ at any domain,
@@ -40,8 +43,9 @@ ALLOWED_EMAIL = re.compile(r"(?i)@(?:users\.noreply\.github\.com|example\.(?:com
 
 
 def unique_local_ipv6(text):
-    """True when text, or text without a trailing colon, is an IPv6 address in fc00::/7."""
-    for t in (text, text.rstrip(":")):
+    """True when text is an IPv6 address in fc00::/7: as it stands, without the colons and
+    dots a sentence may leave at its end, or up to its first dot."""
+    for t in (text, text.rstrip(":."), text.split(".")[0].rstrip(":")):
         try:
             return ipaddress.IPv6Address(t) in ipaddress.IPv6Network("fc00::/7")
         except ValueError:
