@@ -249,6 +249,15 @@ class Drift(unittest.TestCase):
         r = self.relaid(switch, switch.replace("\t\treturn PathToURL", "\t\tp += \"/\"\n\t\treturn PathToURL"))
         self.assertEqual((drift.flag(r), r["new_refs_code"]), ("quiet", []))
 
+    def test_a_use_is_new_when_its_own_statement_is_edited_on_its_line(self):
+        # One line can hold two statements. The call is new when its own statement changed, not the other one.
+        both = "package store\n\nfunc Check(p string) bool {\n\tif u := PathToURL(p); u != \"\" {\n\t\treturn true\n\t}\n\treturn false\n}\n"
+        r = self.relaid(both, both.replace('u != "" {', 'len(u) > 1 {'))                  # the other statement on the line
+        self.assertEqual((drift.flag(r), r["new_refs_code"]), ("quiet", []))
+        self.tearDown(); self.setUp()
+        r = self.relaid(both, both.replace("PathToURL(p);", "PathToURL(p + \"/\");"))      # the call's own statement
+        self.assertEqual((drift.flag(r), self.refs(r)), ("READ", [("PathToURL", "restore.go", 4)]))
+
     def test_line_ends_changed_inside_a_raw_string_are_not_an_edit(self):
         # Go drops a carriage return inside a raw string, so the function is the same code.
         raw = "package store\n\nfunc Template() string {\n\treturn `first\nsecond`\n}\n"
@@ -511,6 +520,9 @@ class Parsing(unittest.TestCase):
         self.assertNotEqual(gosrc.code(gosrc.tokens("a\nb")), gosrc.code(gosrc.tokens("a b")))  # a line end that ends a statement is code
         self.assertEqual(gosrc.code(gosrc.tokens("x := 0X1P-2 + 1E3 + 0B11 + 0XAbC")), gosrc.code(gosrc.tokens("x := 0x1p-2 + 1e3 + 0b11 + 0xAbC")))
         self.assertNotEqual(gosrc.code(gosrc.tokens("x := 0xABC")), gosrc.code(gosrc.tokens("x := 0xabd")))
+        for written, by_gofmt in (("002i", "2i"), ("0_0i", "0i"), ("0i", "0i"), ("0765i", "765i"), ("00.5i", "00.5i"), ("0O17i", "0o17i"), ("007", "007")):
+            self.assertEqual(gosrc.code(gosrc.tokens("x := " + written)), gosrc.code(gosrc.tokens("x := " + by_gofmt)), written)
+        self.assertNotEqual(gosrc.code(gosrc.tokens("x := 007")), gosrc.code(gosrc.tokens("x := 7")))    # 007 is octal: gofmt keeps it
 
     def test_a_signature_runs_from_func_to_the_brace_that_opens_the_body(self):
         src = ("package p\n\nfunc (s *Store[K, V]) Get(k K) V { return s.Get(k) }\n\nvar f = func(a int) R[int] { return 0 }\n\n"
