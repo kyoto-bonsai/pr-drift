@@ -163,7 +163,7 @@ def uses(text, words):
                     if i not in declared and s in piece and word.search(piece):
                         hits.append((s, line + k, statement(), i))
         elif t != gosrc.AUTO:
-            rows[line].append(t)
+            rows[line].append(gosrc.spelled(t))      # a number as gofmt spells it, as in the statement's code
             if t in words and i not in declared:
                 hits.append((t, line, statement(), i))
     while level:

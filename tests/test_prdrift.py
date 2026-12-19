@@ -249,6 +249,14 @@ class Drift(unittest.TestCase):
         r = self.relaid(switch, switch.replace("\t\treturn PathToURL", "\t\tp += \"/\"\n\t\treturn PathToURL"))
         self.assertEqual((drift.flag(r), r["new_refs_code"]), ("quiet", []))
 
+    def test_a_number_respelled_beside_an_edit_elsewhere_is_not_a_new_reference(self):
+        # gofmt writes 002i as 2i and 0X1 as 0x1. The call's line is the same code, and the edit is on another line.
+        for written, by_gofmt in (("002i", "2i"), ("0X1", "0x1")):
+            routes = "package store\n\nvar routes = []any{\n\tPathToURL(\"docs\"), %s,\n\t\"old\",\n}\n"
+            r = self.relaid(routes % written, (routes % by_gofmt).replace('"old"', '"new"'))
+            self.assertEqual((drift.flag(r), r["new_refs_code"]), ("quiet", []), written)
+            self.tearDown(); self.setUp()
+
     def test_a_use_is_new_when_its_own_statement_is_edited_on_its_line(self):
         # One line can hold two statements. The call is new when its own statement changed, not the other one.
         both = "package store\n\nfunc Check(p string) bool {\n\tif u := PathToURL(p); u != \"\" {\n\t\treturn true\n\t}\n\treturn false\n}\n"

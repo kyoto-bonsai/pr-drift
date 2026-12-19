@@ -132,7 +132,7 @@ python3 -m prdrift --help
 Run the commands above from that folder.
 
 ```
-python3 -m unittest discover -s tests      # 104 tests, no network
+python3 -m unittest discover -s tests      # 105 tests, no network
 ```
 
 The tool needs no Go. If you have Go, this compares what `drift` reads in a Go project's files (its functions, where each signature ends, and its tokens, with the semicolons Go adds at a line's end) with what Go's own parser and scanner read, and exits 1 on any difference:
