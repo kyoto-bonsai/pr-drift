@@ -1,18 +1,19 @@
 """pr-drift: checks to run before you send, or re-send, a pull request, and while it is open.
 
-  python3 -m prdrift drift --repo OWNER/NAME --pr 123 [--pr 456] [--base BRANCH] [--since 2026-01-01]
-  python3 -m prdrift drift --local PATH --head REF [--base main]
-  python3 -m prdrift leaks [--config my-private-words.json] FILE [FILE ...]   (or - for standard input)
-  python3 -m prdrift owed --user LOGIN --repo OWNER/NAME [--repo ...] [--commented]
-  python3 -m prdrift checks --repo OWNER/NAME --pr 123 [--pr 456]
-  python3 -m prdrift credit --user LOGIN --repo OWNER/NAME [--since 2026-01-01]
+  pr-drift drift --repo OWNER/NAME --pr 123 [--pr 456] [--base BRANCH] [--since 2026-01-01]
+  pr-drift drift --local PATH --head REF [--base main]
+  pr-drift leaks [--config my-private-words.json] FILE [FILE ...]   (or - for standard input)
+  pr-drift owed --user LOGIN --repo OWNER/NAME [--repo ...] [--commented]
+  pr-drift checks --repo OWNER/NAME --pr 123 [--pr 456]
+  pr-drift credit --user LOGIN --repo OWNER/NAME [--since 2026-01-01]
 
 owed, checks and credit read GitHub's API; set GITHUB_TOKEN for a higher rate limit.
+From a clone, with nothing installed, python3 -m prdrift takes the same arguments.
 Exit status: 0 nothing to look at, 1 something to look at (including a list GitHub
 cut short), 2 the tool could not run, with one sentence on standard error.
 """
 import argparse, json, os, re, subprocess, sys, urllib.error
-from . import checks, credit, drift, leaks, owed
+from . import __version__, checks, credit, drift, leaks, owed
 from .github import TOKEN_MIN, GitHub
 
 CACHE = os.path.join(os.path.expanduser("~"), ".cache", "pr-drift")
@@ -168,6 +169,7 @@ def cmd_credit(a, gh):
 
 def main(argv=None):
     ap = Parser(prog="pr-drift", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version="pr-drift %s" % __version__)
     sub = ap.add_subparsers(dest="cmd")
     d = sub.add_parser("drift", help="has the base branch changed what this pull request means?")
     d.add_argument("--repo", help="a public GitHub repository, OWNER/NAME")

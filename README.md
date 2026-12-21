@@ -2,6 +2,42 @@
 
 Five small readers for someone who keeps pull requests open on other people's projects: two to run before you send or refresh one, three to run while it is open and after it lands.
 
+```
+uv tool install git+https://github.com/kyoto-bonsai/pr-drift
+```
+
+That adds one command, `pr-drift`. It needs Python 3.9 or later and git, and it installs nothing else. [Install](#install) has the other ways, one of them a clone with nothing installed.
+
+## The case `drift` was written for
+
+In November 2026 we had a pull request open on Beads, [gastownhall/beads#8097](https://github.com/gastownhall/beads/pull/8097). It changed how the function `DirToFileURL` spells a Windows drive path in a URL: `file:///C:/...`, where it had been `file://` followed by the path, `file://c:\...`.
+
+On 11 November the base branch gained a new function, `RestoreSourceURL`. It calls `DirToFileURL` and takes the path back out of the URL by cutting `file://` off the front. With the old spelling that leaves the path. With the new one it leaves `/C:/...`.
+
+Git did stop the merge, in two places: the changelog, and the first line of the comment above `DirToFileURL`, which the pull request had reworded and directly above which the base branch had put its new code. Neither stop says that the new function reads what the pull request changed, and settling both changes nothing in it. Our own note on the pull request, five days before the fix, named the two files in conflict and did not mention the new function.
+
+The maintainers found it when they brought the branch up to date on 10 December, and fixed it in [a commit of its own](https://github.com/gastownhall/beads/pull/8097/commits/be445e41761493d49a4aed5db82efbe01227b087). Its message says what the merge would otherwise have done on Windows: "every restore from a drive path would have been refused before Dolt ran".
+
+We wrote the first form of `drift` that day. It uses git alone, and this is what it prints for the pull request as it stood before that fix:
+
+```
+$ pr-drift drift --local beads.git --head bdfdb06aa5 --base b9fabb2983
+bdfdb06aa5 READ  base is 144 commits ahead; 0 same-function edits; 1 new reference in code, 0 in tests
+           the base now calls     DirToFileURL  at internal/storage/versioncontrolops/backup.go:248  | url, err := DirToFileURL(dir)
+```
+
+Line 248 is the first statement of `RestoreSourceURL`. To see it yourself:
+
+```
+git init --bare beads.git
+git -C beads.git fetch --no-tags https://github.com/gastownhall/beads.git bdfdb06aa58ef0ec10f99d3d8f331b61ee961043 b9fabb2983135bf9bb8a5d318ca55f82f84d3cb5
+pr-drift drift --local beads.git --head bdfdb06aa5 --base b9fabb2983
+```
+
+The fetch brings about 180 MB. The first id is the pull request's head before the fix. It is on no branch now, and GitHub still gave it by its id on 21 December 2026. The second is the base branch the fix was made on.
+
+## The five commands
+
 | Command | Question it answers | Reads |
 |---|---|---|
 | `drift` | Has the base branch changed what my pull request means? (Go source only, for now) | git |
@@ -12,13 +48,13 @@ Five small readers for someone who keeps pull requests open on other people's pr
 
 ## 1. Has the base branch changed what your pull request means?
 
-Git warns you only when it cannot combine the changes on the two sides. It stays silent when the base branch has added a new caller of a function your pull request rewrites, in a file your pull request does not touch: there is nothing for it to combine. The pull request still merges, the checks may still pass, and the behaviour is wrong.
+Git warns you only when it cannot combine the changes on the two sides. It stays silent when the base branch has added a new caller of a function your pull request rewrites, in a file your pull request does not touch: there is nothing for it to combine. The pull request still merges, the checks may still pass, and the behaviour is wrong. When the new caller lands beside your change, as in the case above, git stops on the text and still says nothing about the caller.
 
 `drift` looks for exactly that, using git alone. No model is involved. It reads Go source only, and it searches for functions: the ones your pull request edits, adds, removes or renames. A pull request in which it finds nothing it can search is flagged `unread`, never `quiet`.
 
 ```
-python3 -m prdrift drift --repo OWNER/NAME --pr 123 [--pr 456]
-python3 -m prdrift drift --local path/to/clone --head my-branch
+pr-drift drift --repo OWNER/NAME --pr 123 [--pr 456]
+pr-drift drift --local path/to/clone --head my-branch
 ```
 
 `--base` names the branch your pull requests target. With `--repo` it defaults to the repository's default branch, which `drift` reads from GitHub with git; with `--local` it defaults to `main`.
@@ -36,20 +72,15 @@ For each pull request it prints one of four flags:
 | `quiet` | Neither |
 | `unread` | `drift` had nothing it could search, so it cannot tell: the pull request changes no Go file outside tests, or no function in them, or only functions whose names it does not search (see Limits). The line says which |
 
-Sample output:
-
-```
-#412     READ  base is 37 commits ahead; 0 same-function edits; 1 new reference in code, 0 in tests
-           the base now calls     PathToURL  at store/restore.go:4  | return PathToURL(p)
-```
+The output for a real pull request is [near the top of this page](#the-case-drift-was-written-for).
 
 When some of the changed functions have names it does not search, a line under the flag names them. A flag is a place to read, not a verdict.
 
 ## 2. Does this text hold something that should not be sent?
 
 ```
-python3 -m prdrift leaks --config my-private-words.json patch.diff description.md
-git diff main | python3 -m prdrift leaks -
+pr-drift leaks --config my-private-words.json patch.diff description.md
+git diff main | pr-drift leaks -
 ```
 
 It is a last look at one piece of text before you send it: a patch, a description, a comment. It is not a secret scanner for a repository or its history; for that, use a tool built for it, such as gitleaks or TruffleHog.
@@ -78,7 +109,7 @@ Hits are printed masked: a long hit shows its first and last two characters, a s
 ## 3. Where do I owe a reply?
 
 ```
-python3 -m prdrift owed --user YOUR-LOGIN --repo OWNER/NAME [--repo OWNER/OTHER] [--commented]
+pr-drift owed --user YOUR-LOGIN --repo OWNER/NAME [--repo OWNER/OTHER] [--commented]
 ```
 
 For each open issue and pull request you opened (with `--commented`, also those you only commented on), it reads the comments, reviews and inline review comments and lists the open items where a person other than you has written since you last did, oldest first. The number is how many things they wrote since then: each comment and inline comment counts once, and a review counts when it has words of its own or asks for changes with no inline comments. Bots, approvals with no words, and the empty cover of a review whose inline comments are already counted are left out.
@@ -92,7 +123,7 @@ OWNER/NAME#412    pull request 2 since you; last: a-maintainer (review changes_r
 ## 4. Which checks are required, and are mine passing?
 
 ```
-python3 -m prdrift checks --repo OWNER/NAME --pr 412 [--pr 415]
+pr-drift checks --repo OWNER/NAME --pr 412 [--pr 415]
 ```
 
 The required checks come from the two places GitHub keeps them: classic branch protection (the branch endpoint) and rulesets (the branch rules endpoint). A requirement is a name, and sometimes the GitHub App it must come from. Each is matched to the check runs and the commit status of that name on the pull request's head commit, and every result it is matched to must pass. A requirement that names an app reads only that app's newest check run; one that names no app reads the newest check run of each app that sent one, so it may say `red` where GitHub would let the merge through. Newest is by start time; when several runs from one app share it, the worst of them counts. A name reported both as a check run and as a commit status must pass both ways, as GitHub requires. A check that was skipped or neutral counts as passed, as GitHub counts it.
@@ -108,7 +139,7 @@ The verdict is `green` (every required check this reader can see has passed), `r
 ## 5. Is my name on my merged work?
 
 ```
-python3 -m prdrift credit --user YOUR-LOGIN --repo OWNER/NAME [--since 2026-01-01]
+pr-drift credit --user YOUR-LOGIN --repo OWNER/NAME [--since 2026-01-01]
 ```
 
 For each merged pull request you opened, it reads the commit the merge left on the base branch. A squash or rebase commit credits you if you are its author or a `Co-authored-by:` line names you: its name is your login or your profile name, or its address is your GitHub no-reply address. That is `ID+LOGIN@users.noreply.github.com` when ID is your account's number, whatever login follows the `+` (so an address from before you renamed your account still counts), or the older `LOGIN@users.noreply.github.com` when LOGIN is your login. No other address counts, at any domain. Someone else with the same profile name would be credited too. A merge commit keeps your own commits, so it reads those. It then checks that the commit is in the base branch.
@@ -121,19 +152,24 @@ For each merged pull request you opened, it reads the commit the merge left on t
 
 ## Install
 
-Python 3.9 or later and git. Nothing else. The tests pass on Python 3.9, 3.12, 3.13 and 3.14 on macOS, on Python 3.9, 3.12 and 3.14 on Linux and on Python 3.14 on Windows; GitHub runs them on all three at every push (`.github/workflows/tests.yml`). On Windows nothing beyond the tests has been tried.
+Python 3.9 or later and git. Nothing else is installed with it.
+
+```
+uv tool install git+https://github.com/kyoto-bonsai/pr-drift
+```
+
+or `pipx install git+https://github.com/kyoto-bonsai/pr-drift`. Either adds the command `pr-drift`. To run it once and keep nothing: `uvx --from git+https://github.com/kyoto-bonsai/pr-drift pr-drift --help`.
+
+It also runs from a clone with nothing installed, as `python3 -m prdrift` with the same arguments:
 
 ```
 git clone https://github.com/kyoto-bonsai/pr-drift.git
 cd pr-drift
 python3 -m prdrift --help
+python3 -m unittest discover -s tests      # the tests; no network
 ```
 
-Run the commands above from that folder.
-
-```
-python3 -m unittest discover -s tests      # 105 tests, no network
-```
+The tests pass on Python 3.9, 3.12, 3.13 and 3.14 on macOS, on Python 3.9, 3.12 and 3.14 on Linux and on Python 3.14 on Windows. GitHub runs them on all three at every push, then installs the package and runs `pr-drift --version` (`.github/workflows/tests.yml`). On Windows nothing beyond that has been tried.
 
 The tool needs no Go. If you have Go, this compares what `drift` reads in a Go project's files (its functions, where each signature ends, and its tokens, with the semicolons Go adds at a line's end) with what Go's own parser and scanner read, and exits 1 on any difference:
 
@@ -170,7 +206,7 @@ Every command takes `--json`. Every command exits with one of three statuses, so
 
 ## Where it came from
 
-These readers come from the practice of keeping a set of open pull requests current on two open-source projects. `drift` exists because a pull request of ours kept merging cleanly after the base branch added a new reader of a function it had re-spelled.
+These readers come from the practice of keeping a set of open pull requests current on two open-source projects. `drift` came from [the case near the top of this page](#the-case-drift-was-written-for).
 
 ## Licence
 

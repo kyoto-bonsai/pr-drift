@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pr-drift"
+dynamic = ["version"]
+description = "Five small readers for someone who keeps pull requests open on other people's projects"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Andrew Steven Pierce" }]
+
+[project.urls]
+Source = "https://github.com/kyoto-bonsai/pr-drift"
+
+[project.scripts]
+pr-drift = "prdrift.cli:main"
+
+[tool.setuptools]
+packages = ["prdrift"]
+
+[tool.setuptools.dynamic]
+version = { attr = "prdrift.__version__" }

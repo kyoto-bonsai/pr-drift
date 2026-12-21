@@ -22,3 +22,5 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -X dev -W error -m unittest discover -s tests
+      - run: python -m pip install .
+      - run: pr-drift --version
