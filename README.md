@@ -14,11 +14,11 @@ In November 2026 we had a pull request open on Beads, [gastownhall/beads#8097](h
 
 On 11 November the base branch gained a new function, `RestoreSourceURL`. It calls `DirToFileURL` and takes the path back out of the URL by cutting `file://` off the front. With the old spelling that leaves the path. With the new one, for a Windows drive, it leaves `/C:/...`.
 
-Git did stop the merge, in two places: the changelog, and the first line of the comment above `DirToFileURL`, which the pull request had reworded and directly above which the base branch had put its new code. Neither stop says that the new function reads what the pull request changed, and settling both changes nothing in it. Our own note on the pull request, five days before the fix, named the two files in conflict and did not mention the new function.
+Git did stop the merge, in two places: the changelog, and the first line of the comment above `DirToFileURL`, which the pull request had reworded and directly above which the base branch had put its new code. That second stop shows the new code between its markers, `RestoreSourceURL` and its call among 79 lines of it, as the base branch's side. Neither stop says that the new function reads what the pull request changed: the conflict is over a comment line, and settling both stops changes nothing in the function. [Our own note on the pull request](https://github.com/gastownhall/beads/pull/8097#issuecomment-7436912809), five days before the fix, named the two files in conflict and did not mention the new function.
 
 The maintainers found it when they brought the branch up to date on 10 December, and fixed it in [a commit of its own](https://github.com/gastownhall/beads/pull/8097/commits/be445e41761493d49a4aed5db82efbe01227b087). Its message says what the merge would otherwise have done on Windows: "every restore from a drive path would have been refused before Dolt ran".
 
-We wrote the first form of `drift` that day. It uses git alone, and this is what it prints for the pull request as it stood before that fix:
+We wrote the first form of `drift` that day, as a script in our own files. It is not in this repository, whose history starts with the rewrite of 16 December 2026. `drift` uses git alone, and this is what it prints for the pull request as it stood before that fix:
 
 ```
 $ pr-drift drift --local beads.git --head bdfdb06aa5 --base b9fabb2983
@@ -158,7 +158,7 @@ Python 3.9 or later and git. Nothing else is installed with it.
 uv tool install git+https://github.com/kyoto-bonsai/pr-drift
 ```
 
-or `pipx install git+https://github.com/kyoto-bonsai/pr-drift`. Either adds the command `pr-drift`. To run it once and keep nothing: `uvx --from git+https://github.com/kyoto-bonsai/pr-drift pr-drift --help`.
+or `pipx install git+https://github.com/kyoto-bonsai/pr-drift`. Either adds the command `pr-drift`. To run it once without adding the command: `uvx --from git+https://github.com/kyoto-bonsai/pr-drift pr-drift --help`. uv keeps a copy in its cache.
 
 It also runs from a clone with nothing installed, as `python3 -m prdrift` with the same arguments:
 
