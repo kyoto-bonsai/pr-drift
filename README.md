@@ -12,7 +12,7 @@ That adds one command, `pr-drift`. It needs Python 3.9 or later and git, and it 
 
 In November 2026 we had a pull request open on Beads, [gastownhall/beads#8097](https://github.com/gastownhall/beads/pull/8097). It changed how the function `DirToFileURL` spells a Windows drive path in a URL: `file:///C:/...`, where it had been `file://` followed by the path, `file://c:\...`.
 
-On 11 November the base branch gained a new function, `RestoreSourceURL`. It calls `DirToFileURL` and takes the path back out of the URL by cutting `file://` off the front. With the old spelling that leaves the path. With the new one it leaves `/C:/...`.
+On 11 November the base branch gained a new function, `RestoreSourceURL`. It calls `DirToFileURL` and takes the path back out of the URL by cutting `file://` off the front. With the old spelling that leaves the path. With the new one, for a Windows drive, it leaves `/C:/...`.
 
 Git did stop the merge, in two places: the changelog, and the first line of the comment above `DirToFileURL`, which the pull request had reworded and directly above which the base branch had put its new code. Neither stop says that the new function reads what the pull request changed, and settling both changes nothing in it. Our own note on the pull request, five days before the fix, named the two files in conflict and did not mention the new function.
 
