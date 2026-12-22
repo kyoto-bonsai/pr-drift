@@ -208,6 +208,12 @@ Every command takes `--json`. Every command exits with one of three statuses, so
 
 These readers come from the practice of keeping a set of open pull requests current on two open-source projects. `drift` came from [the case near the top of this page](#the-case-drift-was-written-for).
 
+## Cite
+
+Andrew Steven Pierce. pr-drift, version 0.1.0. Private Pierce, 22 December 2026. https://github.com/kyoto-bonsai/pr-drift
+
+Created by [Andrew Steven Pierce](https://privatepierce.com/about/andrew-pierce/). Published by Private Pierce.
+
 ## Licence
 
 MIT. See `LICENSE`.
